@@ -857,9 +857,9 @@ tab_ov, tab_yoy, tab_bga, tab_cat, tab_age, tab_staff, tab_act, tab_exp = st.tab
         "TY vs LY Comparison",
         "Brand, Gender & AFS Size",
         "Category & Sub-Category",
-        "Ageing & ABC",
+        "Ageing",
         "Salesman Performance",
-        "Actions (Reorder / Excess)",
+        "Actions",
         "Export & Email Report",
     ]
 )
