@@ -11,7 +11,7 @@ import streamlit as st
 # PAGE CONFIG & STYLING
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="Stock Gap, Stock Cover & Salesman Tracker | FC Rekabganj (7980)",
+    page_title="Stock Gap, Stock Cover & Salesman Dashboard",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -45,6 +45,8 @@ st.markdown(
 # ---------------------------------------------------------
 # CONSTANTS & HELPERS
 # ---------------------------------------------------------
+NO_STORE_LABEL = "Default Store (Not in File)"
+
 EXCLUDED_KEYWORDS = (
     "consumable",
     "carry bag",
@@ -78,12 +80,20 @@ AGE_ORDER = [
 BUCKET_ORDER = ["0-30 Days", "31-60 Days", "61-90 Days", "91-180 Days", "180+ Days"]
 
 
-def is_excluded_merchandise(cat_series: pd.Series, subcat_series: pd.Series) -> pd.Series:
-    """Return True for non-merchandise items (carry bags, hangers, free samples, store supplies, consumables)."""
-    cat_l = cat_series.astype(str).str.lower().str.strip()
-    sub_l = subcat_series.astype(str).str.lower().str.strip()
+def is_excluded_merchandise(
+    cat_series: pd.Series,
+    subcat_series: pd.Series,
+    prod_type_series: pd.Series | None = None,
+) -> pd.Series:
+    """Exclude non-merchandise items (carry bags, hangers, free samples, store supplies, consumables)."""
     pattern = "|".join(re.escape(k) for k in EXCLUDED_KEYWORDS)
-    return cat_l.str.contains(pattern, na=False) | sub_l.str.contains(pattern, na=False)
+    mask = (
+        cat_series.astype(str).str.lower().str.strip().str.contains(pattern, na=False)
+        | subcat_series.astype(str).str.lower().str.strip().str.contains(pattern, na=False)
+    )
+    if prod_type_series is not None:
+        mask = mask | prod_type_series.astype(str).str.lower().str.strip().str.contains(pattern, na=False)
+    return mask
 
 
 def format_rs(val: float) -> str:
@@ -107,17 +117,37 @@ def pct_change_safe(ty: float, ly: float) -> float:
 
 
 def standardize_age(raw_size) -> str:
+    """Handle formats like '12M - 18M', '12 - 18 M', '0 - 0 M', '2 - 3 Y', 'Free Size'."""
     if pd.isna(raw_size):
         return "Free Size / Other"
     s = str(raw_size).strip().upper()
     s_clean = re.sub(r"\s+", "", s)
 
-    if any(x in s_clean for x in ["101-", "45Y", "FREE", "NAN", "NONE", "OS", "ONESIZE"]):
-        return "Free Size / Other"
+    if not s_clean or any(x in s_clean for x in ["0-0M", "0M-0M", "0-0Y", "101-", "45Y", "FREE", "NAN", "NONE", "OS", "ONESIZE", "-"]):
+        # Only treat '-' alone as Free Size, not ranges like '12-18M'
+        if s_clean == "-" or any(x in s_clean for x in ["0-0M", "0M-0M", "0-0Y", "101-", "45Y", "FREE", "NAN", "NONE", "OS", "ONESIZE"]):
+            return "Free Size / Other"
 
-    m = re.match(r"^(\d+)-(\d+)([MY])$", s_clean)
+    m = re.match(r"^(\d+)([MY])?-(\d+)([MY])$", s_clean)
     if m:
-        low, high, unit = int(m.group(1)), int(m.group(2)), m.group(3)
+        low = int(m.group(1))
+        low_unit = m.group(2)
+        high = int(m.group(3))
+        unit = m.group(4)
+
+        if low == 0 and high == 0:
+            return "Free Size / Other"
+
+        # Convert mixed range like 6M-1Y to months
+        if low_unit == "M" and unit == "Y":
+            high_m = high * 12
+            if high_m <= 12:
+                return "9-12M"
+            elif high_m <= 18:
+                return "12-18M"
+            elif high_m <= 24:
+                return "18-24M"
+
         if unit == "M":
             if high <= 3:
                 return "0-3M"
@@ -173,7 +203,7 @@ def age_days_to_bucket(days: float) -> str:
 
 
 def standardize_age_bucket(raw_val) -> tuple[str, float]:
-    """Convert either numeric days or text bucket ('0-30', '180+', '>180 Days') into (BucketLabel, ApproxDays)."""
+    """Convert either numeric days (e.g. AgeInDays=369) or text bucket ('180+ Days') into (BucketLabel, ApproxDays)."""
     if pd.isna(raw_val):
         return "0-30 Days", 0.0
     num = pd.to_numeric(raw_val, errors="coerce")
@@ -192,15 +222,23 @@ def standardize_age_bucket(raw_val) -> tuple[str, float]:
 
 
 def find_col(df: pd.DataFrame, candidates: list[str], default=None):
-    cols_lower = {c.lower().strip(): c for c in df.columns}
+    cols_lower = {str(c).lower().strip(): c for c in df.columns}
     for cand in candidates:
         if cand.lower().strip() in cols_lower:
             return cols_lower[cand.lower().strip()]
     return default
 
 
+def get_col_series(df: pd.DataFrame, col_name) -> pd.Series:
+    """Safely extract a single Series even if the uploaded CSV has duplicate column names."""
+    s = df[col_name]
+    if isinstance(s, pd.DataFrame):
+        return s.iloc[:, 0]
+    return s
+
+
 def parse_dates_safe(series: pd.Series) -> pd.Series:
-    """Parse ISO (YYYY-MM-DD) dates cleanly while supporting DD-MM-YYYY / DD/MM/YYYY formats."""
+    """Parse both ISO (YYYY-MM-DD) and Indian DD-MM-YYYY / DD/MM/YYYY dates accurately."""
     if pd.api.types.is_datetime64_any_dtype(series):
         return pd.to_datetime(series, errors="coerce")
     s_str = series.astype(str).str.strip()
@@ -216,18 +254,25 @@ def parse_dates_safe(series: pd.Series) -> pd.Series:
 def read_uploaded_file(uploaded_file) -> pd.DataFrame:
     name = uploaded_file.name.lower()
     if name.endswith(".csv"):
-        return pd.read_csv(uploaded_file)
+        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
+            try:
+                uploaded_file.seek(0)
+                return pd.read_csv(uploaded_file, encoding=enc)
+            except UnicodeDecodeError:
+                continue
+        uploaded_file.seek(0)
+        return pd.read_csv(uploaded_file, encoding="latin1", errors="replace")
     return pd.read_excel(uploaded_file)
 
 
 @st.cache_data(show_spinner=False)
 def generate_sample_data():
-    """Sample TY SOH, TY Sales, Ageing, LY SOH, and LY Sales datasets so every tab works immediately."""
+    """Sample datasets matching exact POS export schemas."""
     np.random.seed(42)
-    stores = ["Ayodhya Rekabganj"]
+    stores = ["Sample Store"]
     categories = [
         ("Clothes & Shoes", "Sweat Shirts & Jackets", "Babyhug"),
-        ("Clothes & Shoes", "Sets & Suits", "Babyhug"),
+        ("Clothes & Shoes", "Pajamas & Sets", "Babyhug"),
         ("Clothes & Shoes", "Thermal Wear", "Pine Kids"),
         ("Clothes & Shoes", "Footwear", "Cute Walk"),
         ("Clothes & Shoes", "T-shirts", "Babyoye"),
@@ -236,23 +281,13 @@ def generate_sample_data():
         ("Diapering", "Baby Diapers", "Pampers"),
         ("Diapering", "Baby Wipes", "Babyhug"),
         ("Health & Safety", "Cleansers & Detergents", "Babyhug"),
-        ("Toys & Gaming", "Soft Toys", "Funskool"),
+        ("Toys & Gaming", "Musical Toys", "Babyhug"),
         ("Baby Gear", "Baby Strollers & Prams", "R for Rabbit"),
     ]
-    sizes = [
-        "0 - 3 M",
-        "3 - 6 M",
-        "6 - 9 M",
-        "9 - 12 M",
-        "12 - 18 M",
-        "18 - 24 M",
-        "2 - 3 Y",
-        "3 - 4 Y",
-        "4 - 5 Y",
-        "5 - 6 Y",
-    ]
-    genders = ["Boys", "Girls", "Unisex"]
-    staff_members = ["Amit Shukla", "Akanksha", "Kajal", "Rekha", "Vipin", "Priti"]
+    sizes_ty = ["0 - 3 M", "3 - 6 M", "6 - 9 M", "9 - 12 M", "12 - 18 M", "18 - 24 M", "2 - 3 Y", "3 - 4 Y", "4 - 5 Y", "5 - 6 Y"]
+    sizes_sls = ["0M - 3M", "3M - 6M", "6M - 9M", "9M - 12M", "12M - 18M", "18M - 24M", "2Y - 3Y", "3Y - 4Y", "4Y - 5Y", "5Y - 6Y"]
+    genders = ["Boys", "Girls", "Both"]
+    staff_members = ["Amit Kumar", "Akanksha", "Kajal", "Rekha", "Vipin", "Priti"]
     ty_dates = pd.date_range(start="2026-09-15", end="2026-12-14", freq="D")
     ly_dates = pd.date_range(start="2025-09-15", end="2025-12-14", freq="D")
 
@@ -261,102 +296,108 @@ def generate_sample_data():
 
     for i in range(250):
         cat, subcat, brand = categories[i % len(categories)]
-        size = sizes[i % len(sizes)] if cat == "Clothes & Shoes" else "Free Size"
-        gender = genders[i % len(genders)] if cat == "Clothes & Shoes" else "Unisex"
+        pid = str(23820000 + i)
+        idx_sz = i % len(sizes_ty)
+        size_ty = sizes_ty[idx_sz] if cat == "Clothes & Shoes" else "0 - 0 M"
+        size_sls = sizes_sls[idx_sz] if cat == "Clothes & Shoes" else "Free Size"
+        gender = genders[i % len(genders)] if cat == "Clothes & Shoes" else "Both"
         prod = f"{brand} {subcat} Style-{100+i}"
         mrp = int(np.random.choice([299, 499, 699, 899, 1199, 1499, 2499]))
+        ctc = round(mrp * 0.65, 2)
         soh = int(np.random.choice([0, 0, 2, 4, 8, 12, 18, 25]))
         ly_soh = max(0, int(round(soh * np.random.uniform(0.75, 1.20))))
-        age_days = int(np.random.choice([25, 55, 85, 130, 210, 260]))
+        age_days = int(np.random.choice([25, 55, 85, 130, 210, 369]))
 
-        # SOH file (without Ageing column, matching real store SOH export)
         stock_rows.append(
             {
-                "City": stores[0],
+                "ProductID": pid,
                 "ProductName": prod,
-                "CategoryName": cat,
-                "SubCategoryName": subcat,
-                "BrandName": brand,
-                "MRP": mrp,
                 "AvailableQuantity": soh,
+                "MRP": mrp,
                 "TotalMRP": soh * mrp,
-                "AFS Size": size,
+                "CTC": ctc,
+                "TotalCTC": soh * ctc,
+                "Category": cat,
+                "Subcategory": subcat,
+                "Brand": brand,
                 "Gender": gender,
+                "ProductType": "Merchandise",
+                "Age": size_ty,
             }
         )
 
-        # Separate Ageing file
         ageing_rows.append(
             {
-                "City": stores[0],
+                "productID": pid,
                 "ProductName": prod,
-                "CategoryName": cat,
-                "SubCategoryName": subcat,
+                "Category": cat,
+                "SubCategory": subcat,
                 "BrandName": brand,
-                "MRP": mrp,
-                "AvailableQuantity": soh,
-                "TotalMRP": soh * mrp,
-                "AFS Size": size,
-                "Gender": gender,
-                "ProductAge": age_days,
+                "mrp": mrp,
+                "CTC": ctc,
+                "CurrentStock": soh,
+                "Total": soh * ctc,
+                "AgeInDays": age_days,
             }
         )
 
-        # LY SOH file
         ly_stock_rows.append(
             {
-                "City": stores[0],
+                "FCFID": "7980",
+                "CityName": stores[0],
+                "ProductID": pid,
                 "ProductName": prod,
+                "Stock": ly_soh,
+                "MRP": mrp,
+                "TotalMRP": ly_soh * mrp,
                 "CategoryName": cat,
                 "SubCategoryName": subcat,
                 "BrandName": brand,
-                "MRP": mrp,
-                "AvailableQuantity": ly_soh,
-                "TotalMRP": ly_soh * mrp,
-                "AFS Size": size,
                 "Gender": gender,
+                "ProductType": "Merchandise",
+                "Age": size_ty,
             }
         )
 
-        # TY Sales
-        for _ in range(np.random.randint(1, 5)):
+        for b_idx in range(np.random.randint(1, 5)):
             dt = pd.Timestamp(np.random.choice(ty_dates))
             qty = int(np.random.choice([1, 1, 2, 3]))
             sales_rows.append(
                 {
-                    "BillDate": dt.strftime("%Y-%m-%d"),
-                    "Month": dt.strftime("%b-%Y"),
-                    "City": stores[0],
-                    "Salesman": staff_members[i % len(staff_members)],
+                    "BillNumber": f"T{i}{b_idx}",
+                    "BillDate": dt.strftime("%d-%m-%Y"),
+                    "SalesPerson": staff_members[i % len(staff_members)],
+                    "ProductID": pid,
                     "ProductName": prod,
-                    "CategoryName": cat,
-                    "SubCategoryName": subcat,
-                    "BrandName": brand,
+                    "Category": cat,
+                    "SubCategory": subcat,
+                    "Brand": brand,
                     "MRP": mrp,
-                    "Qty": qty,
-                    "AFS Size": size,
-                    "Gender": gender,
+                    "TotalMRP": qty * mrp,
+                    "Quantity": qty,
+                    "TotalPrice": qty * mrp,
+                    "AFSSize": size_sls,
                 }
             )
 
-        # LY Sales
-        for _ in range(np.random.randint(1, 4)):
+        for b_idx in range(np.random.randint(1, 4)):
             dt = pd.Timestamp(np.random.choice(ly_dates))
             qty = int(np.random.choice([1, 1, 2, 2]))
             ly_sales_rows.append(
                 {
-                    "BillDate": dt.strftime("%Y-%m-%d"),
-                    "Month": dt.strftime("%b-%Y"),
-                    "City": stores[0],
-                    "Salesman": staff_members[i % len(staff_members)],
+                    "BillNumber": f"L{i}{b_idx}",
+                    "BillDate": dt.strftime("%d-%m-%Y"),
+                    "SalesPerson": staff_members[i % len(staff_members)],
+                    "ProductID": pid,
                     "ProductName": prod,
-                    "CategoryName": cat,
-                    "SubCategoryName": subcat,
-                    "BrandName": brand,
+                    "Category": cat,
+                    "SubCategory": subcat,
+                    "Brand": brand,
                     "MRP": mrp,
-                    "Qty": qty,
-                    "AFS Size": size,
-                    "Gender": gender,
+                    "TotalMRP": qty * mrp,
+                    "Quantity": qty,
+                    "TotalPrice": qty * mrp,
+                    "AFSSize": size_sls,
                 }
             )
 
@@ -371,64 +412,71 @@ def generate_sample_data():
 
 def normalize_stock_df(raw_df: pd.DataFrame) -> pd.DataFrame:
     df = raw_df.copy()
-    c_store = find_col(df, ["City", "Store", "StoreName", "Location"])
+    c_store = find_col(df, ["CityName", "City", "Store", "StoreName", "Location", "FirmName"])
+    c_pid = find_col(df, ["ProductID", "ProductId", "productID", "SKU_ID", "ItemID"])
     c_prod = find_col(df, ["ProductName", "StyleCode", "ItemName", "SKU", "Product"])
     c_cat = find_col(df, ["CategoryName", "Category"])
-    c_subcat = find_col(df, ["SubCategoryName", "SubCategory", "Sub Category"])
+    c_subcat = find_col(df, ["SubCategoryName", "Subcategory", "SubCategory", "Sub Category"])
     c_brand = find_col(df, ["BrandName", "Brand"])
-    c_mrp = find_col(df, ["MRP", "UnitMRP", "Price"])
-    c_soh = find_col(df, ["AvailableQuantity", "SOH", "StockQty", "SOHQty", "Qty", "Quantity"])
+    c_mrp = find_col(df, ["MRP", "UnitMRP", "Price", "mrp"])
+    c_soh = find_col(df, ["AvailableQuantity", "Stock", "SOH", "StockQty", "SOHQty", "CurrentStock", "Qty", "Quantity"])
     c_tot_mrp = find_col(df, ["TotalMRP", "StockValue", "TotalValue", "SOHMRP"])
-    c_size = find_col(df, ["AFS Size", "AFSSize", "Size", "AgeGroup", "Age Group"])
+    c_size = find_col(df, ["AFSSize", "AFS Size", "Age", "Size", "AgeGroup", "Age Group"])
     c_gender = find_col(df, ["Gender"])
-    c_age_days = find_col(df, ["ProductAge", "Ageing", "StockAge", "AgeDays", "Days", "AgeBucket", "AgeingBucket"])
+    c_ptype = find_col(df, ["ProductType", "ItemType"])
+    c_age_days = find_col(df, ["AgeInDays", "ProductAge", "Ageing", "StockAge", "AgeDays", "Days", "AgeBucket", "AgeingBucket"])
 
-    out = pd.DataFrame()
-    out["Store"] = df[c_store].fillna("Main Store").astype(str).str.strip() if c_store else "Main Store"
-    out["Product"] = df[c_prod].fillna("Unknown SKU").astype(str).str.strip() if c_prod else "Unknown SKU"
-    out["Category"] = df[c_cat].fillna("Uncategorized").astype(str).str.strip() if c_cat else "Uncategorized"
-    out["SubCategory"] = df[c_subcat].fillna("General").astype(str).str.strip() if c_subcat else "General"
-    out["Brand"] = df[c_brand].fillna("Generic").astype(str).str.strip() if c_brand else "Generic"
-    out["MRP"] = pd.to_numeric(df[c_mrp], errors="coerce").fillna(0) if c_mrp else 0
-    out["SOH"] = pd.to_numeric(df[c_soh], errors="coerce").fillna(0) if c_soh else 0
+    out = pd.DataFrame(index=df.index)
+    out["Store"] = get_col_series(df, c_store).fillna(NO_STORE_LABEL).astype(str).str.strip() if c_store else NO_STORE_LABEL
+    out["ProductID"] = get_col_series(df, c_pid).fillna("").astype(str).str.strip() if c_pid else ""
+    out["Product"] = get_col_series(df, c_prod).fillna("Unknown SKU").astype(str).str.strip() if c_prod else "Unknown SKU"
+    out["Category"] = get_col_series(df, c_cat).fillna("Uncategorized").astype(str).str.strip() if c_cat else "Uncategorized"
+    out["SubCategory"] = get_col_series(df, c_subcat).fillna("General").astype(str).str.strip() if c_subcat else "General"
+    out["Brand"] = get_col_series(df, c_brand).fillna("Generic").astype(str).str.strip() if c_brand else "Generic"
+    out["MRP"] = pd.to_numeric(get_col_series(df, c_mrp), errors="coerce").fillna(0) if c_mrp else 0.0
+    out["SOH"] = pd.to_numeric(get_col_series(df, c_soh), errors="coerce").fillna(0) if c_soh else 0.0
 
     if c_tot_mrp:
-        out["StockMRP"] = pd.to_numeric(df[c_tot_mrp], errors="coerce").fillna(out["SOH"] * out["MRP"])
+        out["StockMRP"] = pd.to_numeric(get_col_series(df, c_tot_mrp), errors="coerce").fillna(out["SOH"] * out["MRP"])
     else:
         out["StockMRP"] = out["SOH"] * out["MRP"]
 
-    out["RawSize"] = df[c_size].fillna("Free Size").astype(str).str.strip() if c_size else "Free Size"
+    out["RawSize"] = get_col_series(df, c_size).fillna("Free Size").astype(str).str.strip() if c_size else "Free Size"
     out["AgeGroup"] = out["RawSize"].apply(standardize_age)
-    out["Gender"] = df[c_gender].fillna("Unisex").astype(str).str.strip() if c_gender else "Unisex"
+    out["Gender"] = get_col_series(df, c_gender).fillna("Unisex").astype(str).str.strip() if c_gender else "Unisex"
+    out["ProductType"] = get_col_series(df, c_ptype).fillna("Merchandise").astype(str).str.strip() if c_ptype else "Merchandise"
 
     if c_age_days:
-        parsed_age = df[c_age_days].apply(standardize_age_bucket)
+        parsed_age = get_col_series(df, c_age_days).apply(standardize_age_bucket)
         out["AgeBucket"] = parsed_age.apply(lambda t: t[0])
         out["AgeDays"] = parsed_age.apply(lambda t: t[1])
     else:
         out["AgeBucket"] = "0-30 Days"
         out["AgeDays"] = 0.0
 
-    mask_valid = ~is_excluded_merchandise(out["Category"], out["SubCategory"])
+    mask_valid = ~is_excluded_merchandise(out["Category"], out["SubCategory"], out["ProductType"])
     return out[mask_valid].copy()
 
 
 def normalize_ageing_df(raw_df: pd.DataFrame) -> pd.DataFrame:
-    """Normalize dedicated Ageing Report supporting both numeric days and text bucket columns."""
+    """Normalize dedicated Product Ageing Report ('CurrentStock', 'AgeInDays', 'mrp')."""
     df = raw_df.copy()
-    c_store = find_col(df, ["City", "Store", "StoreName", "Location"])
+    c_store = find_col(df, ["CityName", "City", "Store", "StoreName", "Location"])
+    c_pid = find_col(df, ["productID", "ProductID", "ProductId", "SKU_ID", "ItemID"])
     c_prod = find_col(df, ["ProductName", "StyleCode", "ItemName", "SKU", "Product"])
     c_cat = find_col(df, ["CategoryName", "Category"])
-    c_subcat = find_col(df, ["SubCategoryName", "SubCategory", "Sub Category"])
+    c_subcat = find_col(df, ["SubCategoryName", "SubCategory", "Subcategory", "Sub Category"])
     c_brand = find_col(df, ["BrandName", "Brand"])
-    c_mrp = find_col(df, ["MRP", "UnitMRP", "Price"])
-    c_soh = find_col(df, ["AvailableQuantity", "SOH", "StockQty", "Qty", "Quantity", "AgeingQty"])
-    c_tot_mrp = find_col(df, ["TotalMRP", "StockValue", "TotalValue", "AgeingValue"])
-    c_size = find_col(df, ["AFS Size", "AFSSize", "Size", "AgeGroup", "Age Group"])
+    c_mrp = find_col(df, ["mrp", "MRP", "UnitMRP", "Price"])
+    c_soh = find_col(df, ["CurrentStock", "AvailableQuantity", "Stock", "SOH", "StockQty", "Qty", "Quantity", "AgeingQty"])
+    c_tot_mrp = find_col(df, ["TotalMRP", "StockValue", "SOHMRP"])  # Deliberately exclude 'Total' (which is CTC value)
+    c_size = find_col(df, ["AFSSize", "AFS Size", "Age", "Size", "AgeGroup", "Age Group"])
     c_gender = find_col(df, ["Gender"])
+    c_ptype = find_col(df, ["ProductType", "ItemType"])
     c_age = find_col(
         df,
         [
+            "AgeInDays",
             "ProductAge",
             "AgeDays",
             "AgeingDays",
@@ -440,53 +488,55 @@ def normalize_ageing_df(raw_df: pd.DataFrame) -> pd.DataFrame:
             "Ageing Bucket",
             "Age Bucket",
             "Bucket",
-            "Age",
         ],
     )
 
-    out = pd.DataFrame()
-    out["Store"] = df[c_store].fillna("Main Store").astype(str).str.strip() if c_store else "Main Store"
-    out["Product"] = df[c_prod].fillna("Unknown SKU").astype(str).str.strip() if c_prod else "Unknown SKU"
-    out["Category"] = df[c_cat].fillna("Uncategorized").astype(str).str.strip() if c_cat else "Uncategorized"
-    out["SubCategory"] = df[c_subcat].fillna("General").astype(str).str.strip() if c_subcat else "General"
-    out["Brand"] = df[c_brand].fillna("Generic").astype(str).str.strip() if c_brand else "Generic"
-    out["MRP"] = pd.to_numeric(df[c_mrp], errors="coerce").fillna(0) if c_mrp else 0
-    out["SOH"] = pd.to_numeric(df[c_soh], errors="coerce").fillna(0) if c_soh else 0
+    out = pd.DataFrame(index=df.index)
+    out["Store"] = get_col_series(df, c_store).fillna(NO_STORE_LABEL).astype(str).str.strip() if c_store else NO_STORE_LABEL
+    out["ProductID"] = get_col_series(df, c_pid).fillna("").astype(str).str.strip() if c_pid else ""
+    out["Product"] = get_col_series(df, c_prod).fillna("Unknown SKU").astype(str).str.strip() if c_prod else "Unknown SKU"
+    out["Category"] = get_col_series(df, c_cat).fillna("Uncategorized").astype(str).str.strip() if c_cat else "Uncategorized"
+    out["SubCategory"] = get_col_series(df, c_subcat).fillna("General").astype(str).str.strip() if c_subcat else "General"
+    out["Brand"] = get_col_series(df, c_brand).fillna("Generic").astype(str).str.strip() if c_brand else "Generic"
+    out["MRP"] = pd.to_numeric(get_col_series(df, c_mrp), errors="coerce").fillna(0) if c_mrp else 0.0
+    out["SOH"] = pd.to_numeric(get_col_series(df, c_soh), errors="coerce").fillna(0) if c_soh else 0.0
 
     if c_tot_mrp:
-        out["StockMRP"] = pd.to_numeric(df[c_tot_mrp], errors="coerce").fillna(out["SOH"] * out["MRP"])
+        out["StockMRP"] = pd.to_numeric(get_col_series(df, c_tot_mrp), errors="coerce").fillna(out["SOH"] * out["MRP"])
     else:
         out["StockMRP"] = out["SOH"] * out["MRP"]
 
-    out["RawSize"] = df[c_size].fillna("Free Size").astype(str).str.strip() if c_size else "Free Size"
+    out["RawSize"] = get_col_series(df, c_size).fillna("Free Size").astype(str).str.strip() if c_size else "Free Size"
     out["AgeGroup"] = out["RawSize"].apply(standardize_age)
-    out["Gender"] = df[c_gender].fillna("Unisex").astype(str).str.strip() if c_gender else "Unisex"
+    out["Gender"] = get_col_series(df, c_gender).fillna("Unisex").astype(str).str.strip() if c_gender else "Unisex"
+    out["ProductType"] = get_col_series(df, c_ptype).fillna("Merchandise").astype(str).str.strip() if c_ptype else "Merchandise"
 
     if c_age:
-        parsed_age = df[c_age].apply(standardize_age_bucket)
+        parsed_age = get_col_series(df, c_age).apply(standardize_age_bucket)
         out["AgeBucket"] = parsed_age.apply(lambda t: t[0])
         out["AgeDays"] = parsed_age.apply(lambda t: t[1])
     else:
         out["AgeBucket"] = "0-30 Days"
         out["AgeDays"] = 0.0
 
-    mask_valid = ~is_excluded_merchandise(out["Category"], out["SubCategory"])
+    mask_valid = ~is_excluded_merchandise(out["Category"], out["SubCategory"], out["ProductType"])
     return out[mask_valid].copy()
 
 
 def normalize_sales_df(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize Product Wise Sale & alternate POS sales formats."""
     df = raw_df.copy()
     c_date = find_col(df, ["BillDate", "Bill Date", "Date", "InvoiceDate", "TransactionDate", "SaleDate"])
     c_month = find_col(df, ["Month", "SalesMonth", "Period"])
-    c_store = find_col(df, ["City", "Store", "StoreName", "Location"])
+    c_store = find_col(df, ["CityName", "City", "Store", "StoreName", "Location"])
     c_staff = find_col(
         df,
         [
+            "SalesPerson",
+            "Sales Person",
             "Salesman",
             "SalesMan",
             "SalesmanName",
-            "SalesPerson",
-            "Sales Person",
             "Staff",
             "StaffName",
             "Employee",
@@ -497,51 +547,92 @@ def normalize_sales_df(raw_df: pd.DataFrame) -> pd.DataFrame:
             "User",
         ],
     )
-    c_bill_no = find_col(df, ["BillNo", "Bill No", "InvoiceNo", "Invoice No", "ReceiptNo", "VoucherNo"])
+    c_bill_no = find_col(df, ["BillNumber", "BillNo", "Bill No", "InvoiceNo", "InvoiceNo.", "Invoice No", "ReceiptNo", "VoucherNo"])
+    c_pid = find_col(df, ["ProductID", "ProductId", "productID", "SKU_ID", "ItemID"])
     c_prod = find_col(df, ["ProductName", "StyleCode", "ItemName", "SKU", "Product"])
     c_cat = find_col(df, ["CategoryName", "Category"])
-    c_subcat = find_col(df, ["SubCategoryName", "SubCategory", "Sub Category"])
+    c_subcat = find_col(df, ["SubCategoryName", "SubCategory", "Subcategory", "Sub Category"])
     c_brand = find_col(df, ["BrandName", "Brand"])
-    c_mrp = find_col(df, ["MRP", "UnitMRP", "Price"])
-    c_qty = find_col(df, ["Qty", "SalesQty", "NetQty", "Quantity", "SoldQty"])
-    c_val = find_col(df, ["NetSalesValue", "NetAmount", "TotalMRP", "SalesValue", "Amount", "NetSale"])
-    c_size = find_col(df, ["AFS Size", "AFSSize", "Size", "AgeGroup", "Age Group"])
+    c_mrp = find_col(df, ["MRP", "UnitMRP", "Price", "mrp"])
+    c_qty = find_col(df, ["Quantity", "Qty", "SalesQty", "NetQty", "SoldQty"])
+    c_val = find_col(df, ["TotalMRP", "TotalPrice", "NetSalesValue", "NetAmount", "SalesValue", "Amount", "NetSale"])
+    c_size = find_col(df, ["AFSSize", "AFS Size", "Age", "Size", "AgeGroup", "Age Group"])
     c_gender = find_col(df, ["Gender"])
+    c_ptype = find_col(df, ["ProductType", "ItemType"])
 
-    out = pd.DataFrame()
+    out = pd.DataFrame(index=df.index)
     if c_date:
-        out["BillDate"] = parse_dates_safe(df[c_date])
+        out["BillDate"] = parse_dates_safe(get_col_series(df, c_date))
     else:
         out["BillDate"] = pd.NaT
 
     if c_month:
-        out["Month"] = df[c_month].fillna("Period").astype(str).str.strip()
+        out["Month"] = get_col_series(df, c_month).fillna("Period").astype(str).str.strip()
     elif c_date:
         out["Month"] = out["BillDate"].dt.strftime("%Y-%m").fillna("Period")
     else:
         out["Month"] = "Period"
 
-    out["Store"] = df[c_store].fillna("Main Store").astype(str).str.strip() if c_store else "Main Store"
-    out["Salesman"] = df[c_staff].fillna("Unassigned").astype(str).str.strip() if c_staff else "Unassigned"
-    out["BillNo"] = df[c_bill_no].fillna("").astype(str).str.strip() if c_bill_no else ""
-    out["Product"] = df[c_prod].fillna("Unknown SKU").astype(str).str.strip() if c_prod else "Unknown SKU"
-    out["Category"] = df[c_cat].fillna("Uncategorized").astype(str).str.strip() if c_cat else "Uncategorized"
-    out["SubCategory"] = df[c_subcat].fillna("General").astype(str).str.strip() if c_subcat else "General"
-    out["Brand"] = df[c_brand].fillna("Generic").astype(str).str.strip() if c_brand else "Generic"
-    out["MRP"] = pd.to_numeric(df[c_mrp], errors="coerce").fillna(0) if c_mrp else 0
-    out["SalesQty"] = pd.to_numeric(df[c_qty], errors="coerce").fillna(0) if c_qty else 0
+    out["Store"] = get_col_series(df, c_store).fillna(NO_STORE_LABEL).astype(str).str.strip() if c_store else NO_STORE_LABEL
+    out["Salesman"] = get_col_series(df, c_staff).fillna("Unassigned").astype(str).str.strip() if c_staff else "Unassigned"
+    out["BillNo"] = get_col_series(df, c_bill_no).fillna("").astype(str).str.strip() if c_bill_no else ""
+    out["ProductID"] = get_col_series(df, c_pid).fillna("").astype(str).str.strip() if c_pid else ""
+    out["Product"] = get_col_series(df, c_prod).fillna("Unknown SKU").astype(str).str.strip() if c_prod else "Unknown SKU"
+    out["Category"] = get_col_series(df, c_cat).fillna("Uncategorized").astype(str).str.strip() if c_cat else "Uncategorized"
+    out["SubCategory"] = get_col_series(df, c_subcat).fillna("General").astype(str).str.strip() if c_subcat else "General"
+    out["Brand"] = get_col_series(df, c_brand).fillna("Generic").astype(str).str.strip() if c_brand else "Generic"
+    out["MRP"] = pd.to_numeric(get_col_series(df, c_mrp), errors="coerce").fillna(0) if c_mrp else 0.0
+    out["SalesQty"] = pd.to_numeric(get_col_series(df, c_qty), errors="coerce").fillna(0) if c_qty else 0.0
 
     if c_val:
-        out["SalesMRP"] = pd.to_numeric(df[c_val], errors="coerce").fillna(out["SalesQty"] * out["MRP"])
+        out["SalesMRP"] = pd.to_numeric(get_col_series(df, c_val), errors="coerce").fillna(out["SalesQty"] * out["MRP"])
     else:
         out["SalesMRP"] = out["SalesQty"] * out["MRP"]
 
-    out["RawSize"] = df[c_size].fillna("Free Size").astype(str).str.strip() if c_size else "Free Size"
+    out["RawSize"] = get_col_series(df, c_size).fillna("Free Size").astype(str).str.strip() if c_size else "Free Size"
     out["AgeGroup"] = out["RawSize"].apply(standardize_age)
-    out["Gender"] = df[c_gender].fillna("Unisex").astype(str).str.strip() if c_gender else "Unisex"
+    out["Gender"] = get_col_series(df, c_gender).fillna("Unisex").astype(str).str.strip() if c_gender else "Unisex"
+    out["ProductType"] = get_col_series(df, c_ptype).fillna("Merchandise").astype(str).str.strip() if c_ptype else "Merchandise"
 
-    mask_valid = ~is_excluded_merchandise(out["Category"], out["SubCategory"])
+    mask_valid = ~is_excluded_merchandise(out["Category"], out["SubCategory"], out["ProductType"])
     return out[mask_valid].copy()
+
+
+def enrich_via_product_id(
+    target_df: pd.DataFrame,
+    ref_dfs: list[pd.DataFrame],
+    fill_gender: bool = True,
+    fill_age: bool = False,
+) -> pd.DataFrame:
+    """Enrich Gender and AgeGroup on Sales/Ageing dataframes using ProductID from SOH files."""
+    if target_df.empty or "ProductID" not in target_df.columns:
+        return target_df
+    valid_refs = [r for r in ref_dfs if not r.empty and "ProductID" in r.columns]
+    if not valid_refs:
+        return target_df
+    ref_all = pd.concat(valid_refs, ignore_index=True)
+    ref_all = ref_all[ref_all["ProductID"] != ""].drop_duplicates(subset=["ProductID"])
+    if ref_all.empty:
+        return target_df
+
+    out = target_df.copy()
+    if fill_gender:
+        gender_map = ref_all.set_index("ProductID")["Gender"].to_dict()
+        mapped_g = out["ProductID"].map(gender_map)
+        out["Gender"] = np.where(
+            (out["Gender"].isin(["Unisex", ""])) & mapped_g.notna() & (mapped_g != ""),
+            mapped_g,
+            out["Gender"],
+        )
+    if fill_age:
+        age_map = ref_all.set_index("ProductID")["AgeGroup"].to_dict()
+        mapped_a = out["ProductID"].map(age_map)
+        out["AgeGroup"] = np.where(
+            (out["AgeGroup"] == "Free Size / Other") & mapped_a.notna() & (mapped_a != ""),
+            mapped_a,
+            out["AgeGroup"],
+        )
+    return out
 
 
 # ---------------------------------------------------------
@@ -549,50 +640,50 @@ def normalize_sales_df(raw_df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------
 st.title("📊 Stock Gap, Stock Cover & Salesman Dashboard")
 st.caption(
-    "Merchandise only — Carry Bags, Hangers, Free Samples & Store Supplies are automatically excluded. Upload your TY, Ageing & LY files below."
+    "Merchandise only — Carry Bags, Hangers, Free Samples, Store Supplies & Consumables are automatically excluded."
 )
 
-with st.expander("📂 Data Files, Analysis Date & Cover Rules (Click to Upload Reports)", expanded=True):
+with st.expander("📂 Data Files, Store Name, Analysis Date & Cover Rules (Click to Upload Reports)", expanded=True):
     st.markdown("##### Current Period (TY) & Ageing Reports")
     u1, u2, u3 = st.columns(3)
     with u1:
         stock_file = st.file_uploader(
             "1. TY Stock Report (SOH - CSV/Excel)",
             type=["csv", "xlsx", "xls"],
-            help="Current Stock on Hand (SOH) file with Category, SubCategory, Brand, Gender, AFS Size, MRP, Qty.",
+            help="Supports Stock Report TY format (ProductID, ProductName, AvailableQuantity, MRP, TotalMRP, Category, Subcategory, Brand, Gender, ProductType, Age).",
         )
     with u2:
         sales_file = st.file_uploader(
-            "2. TY Sales Report (CSV/Excel)",
+            "2. TY Sales Report (Product Wise Sale - CSV/Excel)",
             type=["csv", "xlsx", "xls"],
-            help="Current Sales report with BillDate, Salesman, Category, SubCategory, Brand, Gender, AFS Size, Qty, MRP/NetSales.",
+            help="Supports Product Wise Sale format (BillNumber, BillDate, SalesPerson, ProductID, ProductName, Category, SubCategory, Brand, MRP, TotalMRP, Quantity, TotalPrice, AFSSize).",
         )
     with u3:
         ageing_file = st.file_uploader(
-            "3. Ageing Report (Separate File - CSV/Excel)",
+            "3. Product Ageing Report (CSV/Excel)",
             type=["csv", "xlsx", "xls"],
-            help="Upload your separate Stock Ageing file (with ProductAge/Days or Ageing Bucket + Qty/MRP).",
+            help="Supports Product Ageing format (productID, ProductName, Category, SubCategory, BrandName, mrp, CurrentStock, AgeInDays).",
         )
 
     st.markdown("##### Last Year (LY) Comparison & Analysis Settings")
-    u4, u5, u6, u7 = st.columns([1.2, 1.2, 1.0, 1.1])
+    u4, u5, u6, u7 = st.columns([1.15, 1.15, 1.05, 1.05])
     with u4:
         ly_stock_file = st.file_uploader(
             "4. LY SOH Report (Optional - CSV/Excel)",
             type=["csv", "xlsx", "xls"],
-            help="Last Year Stock on Hand file for YoY SOH Qty & Value comparison.",
+            help="Supports Stock Report LY format (CityName, ProductID, Stock, MRP, TotalMRP, CategoryName, SubCategoryName, BrandName, Gender, ProductType, Age).",
         )
     with u5:
         ly_sales_file = st.file_uploader(
             "5. LY Sales Report (Optional - CSV/Excel)",
             type=["csv", "xlsx", "xls"],
-            help="Last Year Sales file for YoY Sales Qty, Value & Growth % comparison.",
+            help="Supports Product Wise Sale or alternate POS sales formats.",
         )
     with u6:
         analysis_date = st.date_input(
             "📅 Analysis Date",
             value=datetime.date.today(),
-            help="Select the date of this stock & sales analysis (shown on dashboard, Excel report & email).",
+            help="Select the date of this analysis (shown on dashboard, Excel report & email).",
         )
         sales_months_divisor = st.number_input("Sales Period (Months)", min_value=1.0, max_value=12.0, value=3.0, step=1.0)
     with u7:
@@ -616,7 +707,7 @@ elif stock_file is None:
     has_separate_ageing = True
 else:
     raw_ageing = None
-    ageing_source = "Ageing: From SOH (upload Ageing file for bucket breakdown)"
+    ageing_source = "Ageing: Not uploaded"
     has_separate_ageing = False
 
 if ly_stock_file is not None:
@@ -645,6 +736,11 @@ ageing_df = normalize_ageing_df(raw_ageing) if raw_ageing is not None else stock
 ly_stock_df = normalize_stock_df(raw_ly_stock) if (has_ly_stock and not raw_ly_stock.empty) else pd.DataFrame(columns=stock_df.columns)
 ly_sales_df = normalize_sales_df(raw_ly_sales) if (has_ly_sales and not raw_ly_sales.empty) else pd.DataFrame(columns=sales_df.columns)
 
+# Enrich Gender & AFS Size via ProductID across files
+sales_df = enrich_via_product_id(sales_df, [stock_df, ly_stock_df], fill_gender=True, fill_age=False)
+ly_sales_df = enrich_via_product_id(ly_sales_df, [ly_stock_df, stock_df], fill_gender=True, fill_age=False)
+ageing_df = enrich_via_product_id(ageing_df, [stock_df, ly_stock_df], fill_gender=True, fill_age=True)
+
 analysis_date_str = analysis_date.strftime("%d-%b-%Y")
 status_parts = [
     f"Analysis Date: **{analysis_date_str}**",
@@ -657,14 +753,37 @@ status_parts = [
 st.info(" | ".join(status_parts))
 
 # ---------------------------------------------------------
-# GLOBAL FILTERS BAR
+# GLOBAL FILTERS BAR (ANY STORE SAFE)
 # ---------------------------------------------------------
-all_stores = sorted(set(stock_df["Store"]).union(set(sales_df["Store"])).union(set(ageing_df["Store"])))
-all_cats = sorted(set(stock_df["Category"]).union(set(sales_df["Category"])).union(set(ageing_df["Category"])))
+real_stores = sorted(
+    {
+        str(x)
+        for x in set(stock_df["Store"])
+        .union(set(sales_df["Store"]))
+        .union(set(ageing_df["Store"]))
+        .union(set(ly_stock_df["Store"]) if not ly_stock_df.empty else set())
+        .union(set(ly_sales_df["Store"]) if not ly_sales_df.empty else set())
+        if pd.notna(x) and str(x) != NO_STORE_LABEL
+    }
+)
+all_cats = sorted(
+    {
+        str(x)
+        for x in set(stock_df["Category"]).union(set(sales_df["Category"])).union(set(ageing_df["Category"]))
+        if pd.notna(x)
+    }
+)
 
-f1, f2, f3, f4, f5, f6 = st.columns(6)
+f0, f1, f2, f3, f4, f5, f6 = st.columns([1.1, 1.0, 1.0, 1.0, 1.0, 0.9, 1.0])
+with f0:
+    default_store_name = real_stores[0] if len(real_stores) == 1 else "My Store"
+    store_display_name = st.text_input("STORE NAME (For Report)", value=default_store_name)
 with f1:
-    sel_stores = st.multiselect("STORE", all_stores, default=all_stores)
+    if real_stores:
+        sel_stores = st.multiselect("FILTER STORE", real_stores, default=real_stores)
+    else:
+        sel_stores = []
+        st.text_input("FILTER STORE", value="All / Single Store", disabled=True)
 with f2:
     sel_cats = st.multiselect("CATEGORY", all_cats, default=[])
 
@@ -672,18 +791,19 @@ sub_pool = set(stock_df[stock_df["Category"].isin(sel_cats) if sel_cats else sli
     set(sales_df[sales_df["Category"].isin(sel_cats) if sel_cats else slice(None)]["SubCategory"])
 )
 with f3:
-    sel_subcats = st.multiselect("SUB-CATEGORY", sorted(sub_pool), default=[])
+    sel_subcats = st.multiselect("SUB-CATEGORY", sorted({str(x) for x in sub_pool if pd.notna(x)}), default=[])
 
 with f4:
-    all_brands = sorted(set(stock_df["Brand"]).union(set(sales_df["Brand"])))
+    all_brands = sorted({str(x) for x in set(stock_df["Brand"]).union(set(sales_df["Brand"])) if pd.notna(x)})
     sel_brands = st.multiselect("BRAND", all_brands, default=[])
 
 with f5:
-    all_genders = sorted(set(stock_df["Gender"]).union(set(sales_df["Gender"])))
+    all_genders = sorted({str(x) for x in set(stock_df["Gender"]).union(set(sales_df["Gender"])) if pd.notna(x)})
     sel_genders = st.multiselect("GENDER", all_genders, default=[])
 
 with f6:
-    avail_ages = [a for a in AGE_ORDER if a in set(stock_df["AgeGroup"]).union(set(sales_df["AgeGroup"]))]
+    age_union = {str(x) for x in set(stock_df["AgeGroup"]).union(set(sales_df["AgeGroup"])) if pd.notna(x)}
+    avail_ages = [a for a in AGE_ORDER if a in age_union]
     sel_ages = st.multiselect("AFS SIZE / AGE", avail_ages, default=[])
 
 
@@ -691,8 +811,9 @@ def apply_filters(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df.copy()
     res = df.copy()
+    # Only filter by Store on rows that actually have a real Store column value
     if sel_stores:
-        res = res[res["Store"].isin(sel_stores)]
+        res = res[(res["Store"].isin(sel_stores)) | (res["Store"] == NO_STORE_LABEL)]
     if sel_cats:
         res = res[res["Category"].isin(sel_cats)]
     if sel_subcats:
@@ -719,7 +840,7 @@ f_ageing["Old180MRP"] = np.where((f_ageing["AgeDays"] >= 180) | (f_ageing["AgeBu
 # ---------------------------------------------------------
 # CORE MERGED LINE-LEVEL ENGINE
 # ---------------------------------------------------------
-GROUP_KEYS = ["Store", "Category", "SubCategory", "Brand", "Product", "AgeGroup", "Gender"]
+GROUP_KEYS = ["Category", "SubCategory", "Brand", "Product", "AgeGroup", "Gender"]
 
 stk_grp = (
     f_stock.groupby(GROUP_KEYS, as_index=False)
@@ -813,7 +934,6 @@ stockout_lines = int(((merged["SalesQty"] > 0) & (merged["SOH"] == 0)).sum())
 no_sales_qty = merged.loc[merged["SalesQty"] == 0, "SOH"].sum()
 no_sales_mrp = merged.loc[merged["SalesQty"] == 0, "StockMRP"].sum()
 
-# Use Ageing file directly for total 180+d Qty & MRP so separate ageing upload is always 100% accurate
 old_180_qty = f_ageing["Old180Qty"].sum()
 old_180_mrp = f_ageing["Old180MRP"].sum()
 
@@ -857,9 +977,9 @@ tab_ov, tab_yoy, tab_bga, tab_cat, tab_age, tab_staff, tab_act, tab_exp = st.tab
         "TY vs LY Comparison",
         "Brand, Gender & AFS Size",
         "Category & Sub-Category",
-        "Ageing",
+        "Ageing & ABC",
         "Salesman Performance",
-        "Actions",
+        "Actions (Reorder / Excess)",
         "Export & Email Report",
     ]
 )
@@ -932,7 +1052,7 @@ with tab_ov:
             st.info("No stock data matches the current filters.")
 
     with col_right:
-        st.subheader(f"Key readings (As on {analysis_date_str})")
+        st.subheader(f"Key readings ({store_display_name} · {analysis_date_str})")
         top_short_sizes = (
             merged.groupby("AgeGroup")["ShortageQty"].sum().sort_values(ascending=False).head(3)
         )
@@ -986,7 +1106,7 @@ with tab_ov:
 
 # ================= TAB 2: TY vs LY COMPARISON =================
 with tab_yoy:
-    st.subheader(f"📈 TY vs LY Comparison — Sales & SOH (As on {analysis_date_str})")
+    st.subheader(f"📈 TY vs LY Comparison — {store_display_name} ({analysis_date_str})")
 
     if not has_ly_sales and not has_ly_stock:
         st.warning(
@@ -1113,7 +1233,6 @@ with tab_yoy:
 with tab_bga:
     st.subheader("🏷️ Brand, Gender & AFS Size / Age-Group Analysis")
 
-    # --- SECTION A: BRAND ANALYSIS ---
     st.markdown("### 1. Brand-Wise Stock Gap & Sales Performance")
     brand_tbl = (
         merged.groupby("Brand", as_index=False)
@@ -1170,7 +1289,6 @@ with tab_bga:
 
     st.divider()
 
-    # --- SECTION B: GENDER ANALYSIS ---
     st.markdown("### 2. Gender-Wise Stock vs Sales Mix")
     gender_tbl = (
         merged.groupby("Gender", as_index=False)
@@ -1196,8 +1314,26 @@ with tab_bga:
     with g_col1:
         if not gender_tbl.empty:
             fig_gen = go.Figure()
-            fig_gen.add_trace(go.Bar(x=gender_tbl["Gender"], y=gender_tbl["SOH_Share_%"], name="SOH Share %", marker_color="#2563eb", text=gender_tbl["SOH_Share_%"].apply(lambda x: f"{x:.1f}%"), textposition="outside"))
-            fig_gen.add_trace(go.Bar(x=gender_tbl["Gender"], y=gender_tbl["Sales_Share_%"], name="Sales Share %", marker_color="#16a34a", text=gender_tbl["Sales_Share_%"].apply(lambda x: f"{x:.1f}%"), textposition="outside"))
+            fig_gen.add_trace(
+                go.Bar(
+                    x=gender_tbl["Gender"],
+                    y=gender_tbl["SOH_Share_%"],
+                    name="SOH Share %",
+                    marker_color="#2563eb",
+                    text=gender_tbl["SOH_Share_%"].apply(lambda x: f"{x:.1f}%"),
+                    textposition="outside",
+                )
+            )
+            fig_gen.add_trace(
+                go.Bar(
+                    x=gender_tbl["Gender"],
+                    y=gender_tbl["Sales_Share_%"],
+                    name="Sales Share %",
+                    marker_color="#16a34a",
+                    text=gender_tbl["Sales_Share_%"].apply(lambda x: f"{x:.1f}%"),
+                    textposition="outside",
+                )
+            )
             fig_gen.update_layout(barmode="group", height=320, title="Gender Mix: SOH Share % vs Sales Share %", yaxis_title="Share (%)")
             st.plotly_chart(fig_gen, use_container_width=True)
     with g_col2:
@@ -1225,7 +1361,6 @@ with tab_bga:
 
     st.divider()
 
-    # --- SECTION C: AFS SIZE / AGE-GROUP MATRIX ---
     st.markdown("### 3. AFS Size / Age-Group & Gender Gap Matrix")
     age_tbl = (
         merged.groupby(["AgeGroup", "Gender"], as_index=False)
@@ -1328,7 +1463,7 @@ with tab_cat:
 with tab_age:
     st.subheader("⏳ Inventory Ageing Buckets & ABC Revenue Classification")
     if not has_separate_ageing:
-        st.warning("Upload **3. Ageing Report** above for accurate ageing buckets (your SOH file may not include ageing days).")
+        st.warning("Upload **3. Product Ageing Report** above for accurate ageing buckets (SOH file does not include ageing days).")
 
     age_b_df = (
         f_ageing.groupby("AgeBucket", as_index=False)
@@ -1359,7 +1494,6 @@ with tab_age:
             hide_index=True,
         )
 
-    # Category-wise 180+ Days Ageing Table
     cat_180_df = (
         f_ageing.groupby(["Category", "Brand"], as_index=False)
         .agg(Total_Ageing_Qty=("SOH", "sum"), Old_180d_Qty=("Old180Qty", "sum"), Old_180d_MRP=("Old180MRP", "sum"))
@@ -1405,6 +1539,41 @@ with tab_age:
         hide_index=True,
     )
 
+    st.divider()
+    st.markdown("**Sold Items Not Found in Ageing File (Sold-Through / Missing ProductIDs)**")
+    age_pids = {p for p in f_ageing["ProductID"].unique() if p != ""}
+    age_prods = set(f_ageing["Product"].unique())
+    if age_pids:
+        not_in_age_mask = ~f_sales["ProductID"].isin(age_pids)
+    else:
+        not_in_age_mask = ~f_sales["Product"].isin(age_prods)
+
+    sold_not_in_age_df = (
+        f_sales[not_in_age_mask]
+        .groupby(["ProductID", "Category", "SubCategory", "Brand", "Product", "AgeGroup", "Gender"], as_index=False)
+        .agg(Sales_Qty=("SalesQty", "sum"), Sales_MRP=("SalesMRP", "sum"))
+        .sort_values("Sales_MRP", ascending=False)
+    )
+    if not f_stock.empty and not sold_not_in_age_df.empty:
+        stk_pid_map = f_stock.groupby("ProductID")["SOH"].sum().to_dict()
+        sold_not_in_age_df["Current_SOH_Qty"] = sold_not_in_age_df["ProductID"].map(stk_pid_map).fillna(0)
+    else:
+        sold_not_in_age_df["Current_SOH_Qty"] = 0
+
+    if not sold_not_in_age_df.empty:
+        st.caption(
+            f"{len(sold_not_in_age_df):,} sold items ({sold_not_in_age_df['Sales_Qty'].sum():,.0f} Qty | {format_rs(sold_not_in_age_df['Sales_MRP'].sum())}) are not in the Ageing file — these are still included in all Sales, Size Gap, and Replenishment calculations."
+        )
+        st.dataframe(
+            sold_not_in_age_df.head(200).style.format(
+                {"Sales_Qty": "{:,.0f}", "Sales_MRP": "Rs. {:,.0f}", "Current_SOH_Qty": "{:,.0f}"}
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("All sold items are present in the uploaded Ageing file.")
+
 # ================= TAB 6: SALESMAN PERFORMANCE =================
 with tab_staff:
     st.subheader("🧑‍💼 Salesman Performance & Category Contribution")
@@ -1414,7 +1583,7 @@ with tab_staff:
 
     sc1, sc2, sc3 = st.columns([1.2, 1.2, 1.4])
     with sc1:
-        staff_list = sorted(staff_sales_df["Salesman"].unique())
+        staff_list = sorted({str(x) for x in staff_sales_df["Salesman"].unique() if pd.notna(x)})
         selected_staff = st.selectbox(
             "🔍 Search / Select Salesman",
             options=["All Salesmen"] + staff_list,
@@ -1437,7 +1606,7 @@ with tab_staff:
                     & (staff_sales_df["BillDate"].dt.date <= date_range[1])
                 ]
         else:
-            st.caption("Tip: Include a `BillDate` or `Date` column in your Sales file to unlock Daily/Weekly/Quarterly calendar breakdowns.")
+            st.caption("Tip: Include a `BillDate` column in your Sales file to unlock Daily/Weekly/Quarterly calendar breakdowns.")
 
     store_period_val = staff_sales_df["SalesMRP"].sum()
     store_period_qty = staff_sales_df["SalesQty"].sum()
@@ -1608,7 +1777,7 @@ with tab_act:
 
 # ================= TAB 8: EXPORT & EMAIL =================
 with tab_exp:
-    st.subheader(f"📥 Download Multi-Sheet Excel Report (As on {analysis_date_str})")
+    st.subheader(f"📥 Download Multi-Sheet Excel Report ({store_display_name} · {analysis_date_str})")
 
     staff_cat_export = (
         f_sales.groupby(["Salesman", "Category"], as_index=False)
@@ -1621,6 +1790,7 @@ with tab_exp:
         summary_sheet = pd.DataFrame(
             {
                 "Metric": [
+                    "Store Name",
                     "Analysis Date",
                     "Stock on Hand (Qty)",
                     "Stock on Hand (MRP in Rs.)",
@@ -1643,6 +1813,7 @@ with tab_exp:
                     "LY SOH (MRP in Rs.)",
                 ],
                 "Value": [
+                    store_display_name,
                     analysis_date_str,
                     tot_soh,
                     tot_soh_mrp,
@@ -1674,32 +1845,34 @@ with tab_exp:
         age_tbl.to_excel(writer, sheet_name="AFS_Size_Age_Gap", index=False)
         cat_sub.to_excel(writer, sheet_name="Category_SubCategory_Gap", index=False)
         age_b_df.to_excel(writer, sheet_name="Ageing_Summary", index=False)
+        if not sold_not_in_age_df.empty:
+            sold_not_in_age_df.to_excel(writer, sheet_name="Sold_Not_In_Ageing", index=False)
         staff_leaderboard.to_excel(writer, sheet_name="Salesman_Summary", index=False)
         staff_cat_export.to_excel(writer, sheet_name="Salesman_Category_Split", index=False)
         reorder_df.to_excel(writer, sheet_name="Priority_Replenishment", index=False)
         excess_df.to_excel(writer, sheet_name="Excess_and_180d_Ageing", index=False)
 
+    safe_store_slug = re.sub(r"[^A-Za-z0-9]+", "_", store_display_name).strip("_") or "Store"
     st.download_button(
         label=f"⬇️ Download Complete Store & Salesman Report ({analysis_date_str}) (.xlsx)",
         data=excel_buffer.getvalue(),
-        file_name=f"FC_Rekabganj_7980_Report_{analysis_date.strftime('%Y-%m-%d')}.xlsx",
+        file_name=f"{safe_store_slug}_Inventory_Salesman_Report_{analysis_date.strftime('%Y-%m-%d')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
     st.divider()
     st.subheader("✉️ Auto-Drafted Management Summary Email")
-    store_label = ", ".join(sel_stores) if len(sel_stores) <= 2 else "FC Rekabganj, Ayodhya (7980)"
     yoy_email_line = ""
     if has_ly_sales and ly_sales_mrp > 0:
         yoy_email_line += f"\n  - YoY Sales vs LY: {format_rs(tot_sales_mrp)} vs {format_rs(ly_sales_mrp)} ({pct_change_safe(tot_sales_mrp, ly_sales_mrp):+.1f}%)"
     if has_ly_stock and ly_soh_qty > 0:
         yoy_email_line += f"\n  - YoY SOH Qty vs LY: {tot_soh:,.0f} Qty vs {ly_soh_qty:,.0f} Qty ({pct_change_safe(tot_soh, ly_soh_qty):+.1f}%)"
 
-    email_text = f"""Subject: Stock Gap & Stock Cover Review ({analysis_date_str}) – {store_label}
+    email_text = f"""Subject: Stock Gap & Stock Cover Review ({analysis_date_str}) – {store_display_name}
 
 Dear Sir,
 
-Please find below the merchandise-only inventory and stock cover summary for {store_label} as on {analysis_date_str} (carry bags, hangers, free samples & store supplies excluded), based on our latest SOH, Ageing, and {int(sales_months_divisor)}-month sales run rate:
+Please find below the merchandise-only inventory and stock cover summary for {store_display_name} as on {analysis_date_str} (carry bags, hangers, free samples, store supplies & consumables excluded), based on our latest SOH, Ageing, and {int(sales_months_divisor)}-month sales run rate:
 
 1. Overall Stock Position:
   - Total Stock on Hand: {tot_soh:,.0f} Qty ({format_rs(tot_soh_mrp)} at MRP)
@@ -1719,6 +1892,6 @@ Detailed TY vs LY, Brand, Gender, AFS Size, Ageing, Salesman, and SKU-level repl
 
 Regards,
 Yash
-Store Manager – FC Rekabganj, Ayodhya (7980)"""
+Store Manager – {store_display_name}"""
 
     st.text_area("Copy-Paste Email Body", value=email_text, height=360)
