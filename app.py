@@ -525,7 +525,7 @@ def normalize_stock_df(raw_df: pd.DataFrame) -> pd.DataFrame:
     return out[mask_valid].copy()
 
 
-def normalize_ageing_df(raw_df: pd.DataFrame) -> pd.DataFrame:
+def normalize_ageing_df(raw_df: pd.DataFrame, analysis_date: datetime.date | None = None) -> pd.DataFrame:
     df = raw_df.copy()
     c_store = find_col(df, ["CityName", "City", "Store", "StoreName", "Location"])
     c_pid = find_col(df, ["productID", "ProductID", "ProductId", "SKU_ID", "ItemID"])
@@ -543,10 +543,15 @@ def normalize_ageing_df(raw_df: pd.DataFrame) -> pd.DataFrame:
         df,
         [
             "AgeInDays",
+            "Age In Days",
             "ProductAge",
+            "Product Age",
             "AgeDays",
+            "Age Days",
             "AgeingDays",
+            "Ageing Days",
             "StockAge",
+            "Stock Age",
             "Ageing",
             "Days",
             "AgeBucket",
@@ -556,6 +561,7 @@ def normalize_ageing_df(raw_df: pd.DataFrame) -> pd.DataFrame:
             "Bucket",
         ],
     )
+    c_ship_dt = find_col(df, ["ShippingDate", "Shipping Date", "GRNDate", "GRN Date", "InwardDate", "Inward Date", "PODate", "PO Date"])
 
     out = pd.DataFrame(index=df.index)
     out["Store"] = get_col_series(df, c_store).fillna("").astype(str).str.strip() if c_store else ""
@@ -581,6 +587,12 @@ def normalize_ageing_df(raw_df: pd.DataFrame) -> pd.DataFrame:
         parsed_age = get_col_series(df, c_age).apply(standardize_age_bucket)
         out["AgeBucket"] = parsed_age.apply(lambda t: t[0])
         out["AgeDays"] = parsed_age.apply(lambda t: t[1])
+    elif c_ship_dt:
+        ref_dt = pd.Timestamp(analysis_date if analysis_date else datetime.date.today())
+        ship_parsed = parse_dates_safe(get_col_series(df, c_ship_dt))
+        days_calc = (ref_dt - ship_parsed).dt.days.fillna(0).clip(lower=0)
+        out["AgeDays"] = days_calc.astype(float)
+        out["AgeBucket"] = out["AgeDays"].apply(age_days_to_bucket)
     else:
         out["AgeBucket"] = "0-30 Days"
         out["AgeDays"] = 0.0
@@ -1077,7 +1089,7 @@ else:
 
 stock_df = normalize_stock_df(raw_stock)
 sales_df = normalize_sales_df(raw_sales)
-ageing_raw_norm = normalize_ageing_df(raw_ageing) if raw_ageing is not None else pd.DataFrame(columns=stock_df.columns)
+ageing_raw_norm = normalize_ageing_df(raw_ageing, analysis_date=analysis_date) if raw_ageing is not None else pd.DataFrame(columns=stock_df.columns)
 ly_stock_df = normalize_stock_df(raw_ly_stock) if (has_ly_stock and not raw_ly_stock.empty) else pd.DataFrame(columns=stock_df.columns)
 ly_sales_df = normalize_sales_df(raw_ly_sales) if (has_ly_sales and not raw_ly_sales.empty) else pd.DataFrame(columns=sales_df.columns)
 
@@ -1085,13 +1097,44 @@ sales_df = enrich_via_product_id(sales_df, [stock_df, ly_stock_df], fill_gender=
 ly_sales_df = enrich_via_product_id(ly_sales_df, [ly_stock_df, stock_df], fill_gender=True, fill_age=True, fill_ptype=True)
 ageing_raw_norm = enrich_via_product_id(ageing_raw_norm, [stock_df, ly_stock_df], fill_gender=True, fill_age=True, fill_ptype=True)
 
-# Merge Fresh Stock (in TY SOH but NOT in uploaded Ageing file) into combined ageing_df
+# Reconcile uploaded Ageing file with TY SOH so Qty & MRP match 100% of current SOH, plus Fresh Stock
 if has_separate_ageing and not ageing_raw_norm.empty:
-    age_file_pids = {p for p in ageing_raw_norm["ProductID"].unique() if p != ""}
+    age_work = ageing_raw_norm.copy()
+    if not stock_df.empty:
+        ty_pid_totals = stock_df.groupby("ProductID", as_index=False).agg(
+            TY_SOH=("SOH", "sum"),
+            TY_MRP=("StockMRP", "sum"),
+            TY_UnitMRP=("MRP", "mean"),
+        ).set_index("ProductID")
+        age_pid_soh = age_work.groupby("ProductID")["SOH"].sum().to_dict()
+
+        def _reconcile_row_soh(row):
+            pid = row["ProductID"]
+            if pid not in ty_pid_totals.index:
+                return row["SOH"], row["StockMRP"]
+            ty_q = float(ty_pid_totals.loc[pid, "TY_SOH"])
+            ty_m = float(ty_pid_totals.loc[pid, "TY_MRP"])
+            ag_q = float(age_pid_soh.get(pid, 0.0))
+            if ty_q <= 0:
+                return 0.0, 0.0
+            if ag_q <= 0:
+                cnt = int((age_work["ProductID"] == pid).sum()) or 1
+                return ty_q / cnt, ty_m / cnt
+            ratio = ty_q / ag_q
+            new_q = float(row["SOH"]) * ratio
+            unit_m = float(row["MRP"]) if float(row["MRP"]) > 0 else float(ty_pid_totals.loc[pid, "TY_UnitMRP"])
+            return new_q, new_q * unit_m
+
+        reconciled = age_work.apply(_reconcile_row_soh, axis=1)
+        age_work["SOH"] = [r[0] for r in reconciled]
+        age_work["StockMRP"] = [r[1] for r in reconciled]
+        age_work = age_work[age_work["SOH"] > 0].copy()
+
+    age_file_pids = {p for p in age_work["ProductID"].unique() if p != ""}
     fresh_from_soh = stock_df[(stock_df["SOH"] > 0) & (~stock_df["ProductID"].isin(age_file_pids))].copy()
     fresh_from_soh["AgeBucket"] = "Fresh Stock (Not in Ageing)"
     fresh_from_soh["AgeDays"] = 0.0
-    ageing_df = pd.concat([ageing_raw_norm, fresh_from_soh], ignore_index=True)
+    ageing_df = pd.concat([age_work, fresh_from_soh], ignore_index=True)
 else:
     age_file_pids = set()
     ageing_df = stock_df[stock_df["SOH"] > 0].copy()
@@ -1955,9 +1998,9 @@ with tab_pid:
         hide_index=True,
     )
 
-# ================= TAB 8: AGEING (30/90/180/270/365+ & FRESH STOCK & 100% SALE CONTRIBUTION) =================
+# ================= TAB 8: AGEING (UNIFIED SHEET + CUMULATIVE + PRODUCTID TOP/BOTTOM) =================
 with tab_age:
-    st.subheader("⏳ Ageing Analysis (Fresh + 30+, 90+, 180+, 270+, 365+ Days) & Sale Contribution")
+    st.subheader("⏳ Ageing Analysis (Fresh + 0-30, 31-90, 91-180, 181-270, 271-365, 365+ Days & Sold-Out) — Unified View")
     if not has_separate_ageing:
         st.warning("Upload **3. Product Ageing Report** above for ageing days (currently all SOH is treated as Fresh Stock).")
 
@@ -1969,7 +2012,6 @@ with tab_age:
         .groupby("ProductID", as_index=False)
         .agg(AgeDays=("AgeDays", "max"), AgeBucket=("AgeBucket", "first"))
     )
-    # Recompute AgeBucket from max AgeDays except when Fresh Stock
     pid_age_map_df["AgeBucket"] = np.where(
         pid_age_map_df["AgeBucket"] == "Fresh Stock (Not in Ageing)",
         "Fresh Stock (Not in Ageing)",
@@ -1982,12 +2024,11 @@ with tab_age:
     age_b_stk = f_ageing.groupby("AgeBucket", as_index=False).agg(SOH_Qty=("SOH", "sum"), Stock_MRP=("StockMRP", "sum"))
     age_b_sls = sls_with_age.groupby("AgeBucket", as_index=False).agg(Sales_Qty=("Sales_Qty", "sum"), Net_Sales=("Net_Sales", "sum"))
 
-    age_b_df = age_b_stk.merge(age_b_sls, on="AgeBucket", how="outer").fillna(0)
     full_bucket_order = BUCKET_ORDER + ["Sold-Out (Not in Ageing / Not in SOH)"]
-    age_b_df["Rank"] = age_b_df["AgeBucket"].apply(lambda x: full_bucket_order.index(x) if x in full_bucket_order else 99)
-    age_b_df = age_b_df.sort_values("Rank").drop(columns=["Rank"])
+    age_b_df = pd.DataFrame({"AgeBucket": full_bucket_order}).merge(age_b_stk, on="AgeBucket", how="left").merge(age_b_sls, on="AgeBucket", how="left").fillna(0)
 
     tot_age_qty = age_b_df["SOH_Qty"].sum()
+    tot_age_mrp = age_b_df["Stock_MRP"].sum()
     age_b_df["SOH_Share_%"] = np.where(tot_age_qty > 0, age_b_df["SOH_Qty"] / tot_age_qty * 100, 0.0)
     age_b_df["Sale_Qty_Contrib_%"] = np.where(tot_sales_qty > 0, age_b_df["Sales_Qty"] / tot_sales_qty * 100, 0.0)
     age_b_df["Sale_Val_Contrib_%"] = np.where(tot_net_sales > 0, age_b_df["Net_Sales"] / tot_net_sales * 100, 0.0)
@@ -1995,6 +2036,61 @@ with tab_age:
         (age_b_df["SOH_Qty"] + age_b_df["Sales_Qty"]) > 0,
         age_b_df["Sales_Qty"] / (age_b_df["SOH_Qty"] + age_b_df["Sales_Qty"]) * 100,
         0.0,
+    )
+
+    total_row_age = pd.DataFrame(
+        [
+            {
+                "AgeBucket": "TOTAL (100% SOH + 100% Sales)",
+                "SOH_Qty": tot_age_qty,
+                "Stock_MRP": tot_age_mrp,
+                "SOH_Share_%": 100.0 if tot_age_qty > 0 else 0.0,
+                "Sales_Qty": age_b_df["Sales_Qty"].sum(),
+                "Sale_Qty_Contrib_%": age_b_df["Sale_Qty_Contrib_%"].sum(),
+                "Net_Sales": age_b_df["Net_Sales"].sum(),
+                "Sale_Val_Contrib_%": age_b_df["Sale_Val_Contrib_%"].sum(),
+                "Sell_Through_%": (age_b_df["Sales_Qty"].sum() / (tot_age_qty + age_b_df["Sales_Qty"].sum()) * 100)
+                if (tot_age_qty + age_b_df["Sales_Qty"].sum()) > 0
+                else 0.0,
+            }
+        ]
+    )
+    unified_age_df = pd.concat(
+        [
+            age_b_df[
+                [
+                    "AgeBucket",
+                    "SOH_Qty",
+                    "Stock_MRP",
+                    "SOH_Share_%",
+                    "Sales_Qty",
+                    "Sale_Qty_Contrib_%",
+                    "Net_Sales",
+                    "Sale_Val_Contrib_%",
+                    "Sell_Through_%",
+                ]
+            ],
+            total_row_age,
+        ],
+        ignore_index=True,
+    )
+
+    st.markdown("**1. Unified Ageing Stock, Sales Contribution & Sell-Through (100% SOH + Fresh + Sold-Out in One Table)**")
+    st.dataframe(
+        unified_age_df.style.format(
+            {
+                "SOH_Qty": "{:,.0f}",
+                "Stock_MRP": "Rs. {:,.0f}",
+                "SOH_Share_%": "{:.1f}%",
+                "Sales_Qty": "{:,.0f}",
+                "Sale_Qty_Contrib_%": "{:.1f}%",
+                "Net_Sales": "Rs. {:,.0f}",
+                "Sale_Val_Contrib_%": "{:.1f}%",
+                "Sell_Through_%": "{:.1f}%",
+            }
+        ),
+        use_container_width=True,
+        hide_index=True,
     )
 
     # Cumulative Thresholds: 30+, 90+, 180+, 270+, 365+
@@ -2022,35 +2118,18 @@ with tab_age:
         )
     cum_age_df = pd.DataFrame(cum_rows)
 
-    st.markdown("**1. Cumulative Ageing Thresholds (30+, 90+, 180+, 270+, 365+ Days) & Sale Contribution**")
-    st.dataframe(
-        cum_age_df.style.format(
-            {
-                "SOH_Qty": "{:,.0f}",
-                "SOH_MRP": "Rs. {:,.0f}",
-                "SOH_Share_%": "{:.1f}%",
-                "Sales_Qty": "{:,.0f}",
-                "Sale_Qty_Contrib_%": "{:.1f}%",
-                "Net_Sales": "Rs. {:,.0f}",
-                "Sale_Val_Contrib_%": "{:.1f}%",
-                "Sell_Through_%": "{:.1f}%",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    c_a1, c_a2 = st.columns(2)
+    c_a1, c_a2 = st.columns([1.0, 1.3])
     with c_a1:
         fig_b = px.bar(age_b_df, x="AgeBucket", y="SOH_Qty", text_auto=True, title="Stock Qty by Ageing Bucket (incl. Fresh Stock)", color="AgeBucket")
+        fig_b.update_layout(showlegend=False, height=340)
         st.plotly_chart(fig_b, use_container_width=True)
     with c_a2:
-        st.markdown("**2. Complete Bucket Reconciliation (100% of SOH + 100% of Sales)**")
+        st.markdown("**2. Cumulative Ageing Thresholds (30+, 90+, 180+, 270+, 365+ Days)**")
         st.dataframe(
-            age_b_df.style.format(
+            cum_age_df.style.format(
                 {
                     "SOH_Qty": "{:,.0f}",
-                    "Stock_MRP": "Rs. {:,.0f}",
+                    "SOH_MRP": "Rs. {:,.0f}",
                     "SOH_Share_%": "{:.1f}%",
                     "Sales_Qty": "{:,.0f}",
                     "Sale_Qty_Contrib_%": "{:.1f}%",
@@ -2064,7 +2143,111 @@ with tab_age:
         )
 
     st.divider()
-    st.markdown("**3. Sold Items Not in Ageing File (Sold-Out + Fresh Stock Sales)**")
+    st.markdown("**3. ProductID Ageing & Top/Bottom Seller Analysis (Same Format with Ageing Bucket & Days)**")
+    ac1, ac2, ac3, ac4, ac5 = st.columns([1.15, 1.15, 1.1, 0.9, 1.2])
+    with ac1:
+        age_pid_cats = st.multiselect("Category (Multi-Select)", sorted(merged["Category"].unique()), default=[], key="age_pid_cat_ms")
+    age_sub_opts = sorted(merged[merged["Category"].isin(age_pid_cats)]["SubCategory"].unique()) if age_pid_cats else sorted(merged["SubCategory"].unique())
+    with ac2:
+        age_pid_subs = st.multiselect("Sub-Category (Multi-Select)", age_sub_opts, default=[], key="age_pid_sub_ms")
+    with ac3:
+        age_rank_mode = st.selectbox("View Type", ["All Products", "Best Sellers (Top N)", "Bottom Sellers (Bottom N)"], key="age_rank_mode")
+    with ac4:
+        age_top_n = st.selectbox("Limit (N)", [10, 50, 100, 200, "All"], index=1, key="age_top_n")
+    with ac5:
+        age_bucket_filt = st.multiselect("Filter Ageing Bucket", full_bucket_order, default=[], key="age_bkt_ms")
+
+    age_pid_base = merged.merge(pid_age_map_df, on="ProductID", how="left")
+    age_pid_base["AgeBucket"] = np.where(
+        age_pid_base["SOH"] == 0,
+        "Sold-Out (Not in Ageing / Not in SOH)",
+        age_pid_base["AgeBucket"].fillna("Fresh Stock (Not in Ageing)"),
+    )
+    age_pid_base["AgeDays"] = age_pid_base["AgeDays"].fillna(0.0)
+
+    if age_pid_cats:
+        age_pid_base = age_pid_base[age_pid_base["Category"].isin(age_pid_cats)]
+    if age_pid_subs:
+        age_pid_base = age_pid_base[age_pid_base["SubCategory"].isin(age_pid_subs)]
+    if age_bucket_filt:
+        age_pid_base = age_pid_base[age_pid_base["AgeBucket"].isin(age_bucket_filt)]
+
+    age_pid_df = (
+        age_pid_base[
+            [
+                "ProductID",
+                "Product",
+                "Category",
+                "SubCategory",
+                "Brand",
+                "Gender",
+                "AgeGroup",
+                "AgeBucket",
+                "AgeDays",
+                "UnitMRP",
+                "SOH",
+                "SalesQty",
+                "SalesMRP",
+                "NetSales",
+                "DiscountAmt",
+                "MonthlyRunRate",
+                "CoverMonths",
+                "TargetQty",
+                "ShortageQty",
+                "ExcessQty",
+                "Status",
+            ]
+        ]
+        .rename(
+            columns={
+                "AgeGroup": "AFS_Size",
+                "SOH": "SOH_Qty",
+                "SalesQty": "Sales_Qty",
+                "SalesMRP": "Gross_MRP",
+                "NetSales": "Net_Sales",
+                "DiscountAmt": "Discount_Rs",
+                "MonthlyRunRate": "Monthly_Avg_Qty",
+                "CoverMonths": "Cover_Mo",
+            }
+        )
+    )
+    age_pid_df["Discount_%"] = np.where(age_pid_df["Gross_MRP"] > 0, age_pid_df["Discount_Rs"] / age_pid_df["Gross_MRP"] * 100, 0.0)
+
+    if age_rank_mode == "Best Sellers (Top N)":
+        age_pid_disp = age_pid_df.sort_values(["Net_Sales", "Sales_Qty"], ascending=False)
+    elif age_rank_mode == "Bottom Sellers (Bottom N)":
+        age_pid_disp = age_pid_df.sort_values(["Sales_Qty", "Net_Sales", "SOH_Qty"], ascending=[True, True, False])
+    else:
+        age_pid_disp = age_pid_df.sort_values(["AgeDays", "SOH_Qty"], ascending=False)
+
+    if age_top_n != "All":
+        age_pid_disp = age_pid_disp.head(int(age_top_n))
+
+    st.caption(f"Showing {len(age_pid_disp):,} ProductIDs out of {len(age_pid_df):,} matching rows.")
+    st.dataframe(
+        age_pid_disp.style.format(
+            {
+                "AgeDays": "{:,.0f}",
+                "UnitMRP": "Rs. {:,.0f}",
+                "SOH_Qty": "{:,.0f}",
+                "Sales_Qty": "{:,.0f}",
+                "Gross_MRP": "Rs. {:,.0f}",
+                "Net_Sales": "Rs. {:,.0f}",
+                "Discount_Rs": "Rs. {:,.0f}",
+                "Discount_%": "{:.1f}%",
+                "Monthly_Avg_Qty": "{:,.1f}",
+                "Cover_Mo": "{:.1f}",
+                "TargetQty": "{:,.0f}",
+                "ShortageQty": "{:,.0f}",
+                "ExcessQty": "{:,.0f}",
+            }
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.divider()
+    st.markdown("**4. Sold Items Not in Ageing File (Sold-Out + Fresh Stock Sales)**")
     not_in_age_mask = ~f_sales["ProductID"].isin(age_file_pids) if age_file_pids else pd.Series(True, index=f_sales.index)
     sold_not_in_age_df = (
         f_sales[not_in_age_mask]
@@ -2428,7 +2611,7 @@ with tab_exp:
 
         pid_analysis_df.to_excel(writer, sheet_name="ProductID_Analysis", index=False)
         cum_age_df.to_excel(writer, sheet_name="Ageing_Thresholds_30_365", index=False)
-        age_b_df.to_excel(writer, sheet_name="Ageing_Buckets_and_Sales", index=False)
+        unified_age_df.to_excel(writer, sheet_name="Ageing_Buckets_and_Sales", index=False)
         if not sold_not_in_age_df.empty:
             sold_not_in_age_df.to_excel(writer, sheet_name="Sold_Not_In_Ageing", index=False)
         staff_leaderboard.to_excel(writer, sheet_name="Salesman_KPIs_and_Ach", index=False)
