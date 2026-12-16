@@ -91,14 +91,15 @@ BUCKET_ORDER = [
 
 
 def clean_pid(series: pd.Series) -> pd.Series:
-    """Normalize ProductID so '23827851.0' and '23827851' always match identically."""
-    return (
+    """Normalize ProductID so '23827851.0', '0023827851', and '23827851' always match identically."""
+    s = (
         series.fillna("")
         .astype(str)
         .str.strip()
         .str.replace(r"\.0+$", "", regex=True)
-        .replace({"nan": "", "None": "", "NaN": ""})
+        .str.replace(r"^0+(?=\d)", "", regex=True)
     )
+    return s.where(~s.str.lower().isin(["nan", "none", "null", "na", "-"]), "")
 
 
 def normalize_label(series: pd.Series, default: str = "") -> pd.Series:
@@ -480,7 +481,7 @@ def generate_sample_data():
 def normalize_stock_df(raw_df: pd.DataFrame) -> pd.DataFrame:
     df = raw_df.copy()
     c_store = find_col(df, ["CityName", "City", "Store", "StoreName", "Location", "FirmName"])
-    c_pid = find_col(df, ["ProductID", "ProductId", "productID", "SKU_ID", "ItemID"])
+    c_pid = find_col(df, ["ProductID", "ProductId", "productID", "Product ID", "Product Id", "Product_ID", "SKU_ID", "SKU ID", "ItemID", "Item ID", "Item_ID"])
     c_prod = find_col(df, ["ProductName", "StyleCode", "ItemName", "SKU", "Product"])
     c_cat = find_col(df, ["CategoryName", "Category"])
     c_subcat = find_col(df, ["SubCategoryName", "Subcategory", "SubCategory", "Sub Category"])
@@ -528,7 +529,7 @@ def normalize_stock_df(raw_df: pd.DataFrame) -> pd.DataFrame:
 def normalize_ageing_df(raw_df: pd.DataFrame, analysis_date: datetime.date | None = None) -> pd.DataFrame:
     df = raw_df.copy()
     c_store = find_col(df, ["CityName", "City", "Store", "StoreName", "Location"])
-    c_pid = find_col(df, ["productID", "ProductID", "ProductId", "SKU_ID", "ItemID"])
+    c_pid = find_col(df, ["productID", "ProductID", "ProductId", "Product ID", "Product Id", "Product_ID", "SKU_ID", "SKU ID", "ItemID", "Item ID", "Item_ID"])
     c_prod = find_col(df, ["ProductName", "StyleCode", "ItemName", "SKU", "Product"])
     c_cat = find_col(df, ["CategoryName", "Category"])
     c_subcat = find_col(df, ["SubCategoryName", "SubCategory", "Subcategory", "Sub Category"])
@@ -625,7 +626,7 @@ def normalize_sales_df(raw_df: pd.DataFrame) -> pd.DataFrame:
         ],
     )
     c_bill_no = find_col(df, ["BillNumber", "BillNo", "Bill No", "InvoiceNo", "InvoiceNo.", "Invoice No", "ReceiptNo", "VoucherNo"])
-    c_pid = find_col(df, ["ProductID", "ProductId", "productID", "SKU_ID", "ItemID"])
+    c_pid = find_col(df, ["ProductID", "ProductId", "productID", "Product ID", "Product Id", "Product_ID", "SKU_ID", "SKU ID", "ItemID", "Item ID", "Item_ID"])
     c_prod = find_col(df, ["ProductName", "StyleCode", "ItemName", "SKU", "Product"])
     c_cat = find_col(df, ["CategoryName", "Category"])
     c_subcat = find_col(df, ["SubCategoryName", "SubCategory", "Subcategory", "Sub Category"])
@@ -1121,9 +1122,9 @@ if has_separate_ageing and not ageing_raw_norm.empty:
                 cnt = int((age_work["ProductID"] == pid).sum()) or 1
                 return ty_q / cnt, ty_m / cnt
             ratio = ty_q / ag_q
-            new_q = float(row["SOH"]) * ratio
+            new_q = round(float(row["SOH"]) * ratio)
             unit_m = float(row["MRP"]) if float(row["MRP"]) > 0 else float(ty_pid_totals.loc[pid, "TY_UnitMRP"])
-            return new_q, new_q * unit_m
+            return float(new_q), float(new_q) * unit_m
 
         reconciled = age_work.apply(_reconcile_row_soh, axis=1)
         age_work["SOH"] = [r[0] for r in reconciled]
@@ -1342,7 +1343,7 @@ st.divider()
 # ---------------------------------------------------------
 # TABS (10 CLEAN TABS)
 # ---------------------------------------------------------
-tab_ov, tab_yoy_stk, tab_yoy_sls, tab_deg, tab_bga, tab_cat, tab_pid, tab_age, tab_staff, tab_act, tab_exp = st.tabs(
+tab_ov, tab_yoy_stk, tab_yoy_sls, tab_deg, tab_bga, tab_cat, tab_age, tab_staff, tab_act, tab_exp = st.tabs(
     [
         "Overview",
         "TY vs LY Stock",
@@ -1350,7 +1351,6 @@ tab_ov, tab_yoy_stk, tab_yoy_sls, tab_deg, tab_bga, tab_cat, tab_pid, tab_age, t
         "Degrowth Analysis",
         "Brand, Gender & AFS Size",
         "Category & Sub-Category",
-        "ProductID Analysis (Top/Bottom)",
         "Ageing (30/90/180/270/365+)",
         "Salesman Performance",
         "Actions (Reorder & Liquidation)",
@@ -1896,108 +1896,6 @@ with tab_cat:
         hide_index=True,
     )
 
-# ================= TAB 7: PRODUCT ID ANALYSIS (SEPARATE TAB, TOP/BOTTOM SELLERS, MULTI-SELECT) =================
-with tab_pid:
-    st.subheader("🔎 ProductID-Level Stock & Sales Analysis (Best Sellers & Bottom Sellers)")
-
-    pc1, pc2, pc3, pc4, pc5 = st.columns([1.15, 1.15, 1.1, 0.9, 1.2])
-    with pc1:
-        pid_cats = st.multiselect("Category (Multi-Select)", sorted(merged["Category"].unique()), default=[], key="pid_cat_ms")
-    sub_opts_pid = sorted(merged[merged["Category"].isin(pid_cats)]["SubCategory"].unique()) if pid_cats else sorted(merged["SubCategory"].unique())
-    with pc2:
-        pid_subs = st.multiselect("Sub-Category (Multi-Select)", sub_opts_pid, default=[], key="pid_sub_ms")
-    with pc3:
-        rank_mode = st.selectbox("View Type", ["All Products", "Best Sellers (Top N)", "Bottom Sellers (Bottom N)"])
-    with pc4:
-        top_n_opt = st.selectbox("Limit (N)", [10, 50, 100, 200, "All"], index=1)
-    with pc5:
-        pid_search = st.text_input("Search ProductID / Name", value="")
-
-    pid_view = merged.copy()
-    if pid_cats:
-        pid_view = pid_view[pid_view["Category"].isin(pid_cats)]
-    if pid_subs:
-        pid_view = pid_view[pid_view["SubCategory"].isin(pid_subs)]
-    if pid_search.strip():
-        q = pid_search.strip().lower()
-        pid_view = pid_view[
-            pid_view["ProductID"].astype(str).str.lower().str.contains(q, na=False)
-            | pid_view["Product"].astype(str).str.lower().str.contains(q, na=False)
-        ]
-
-    pid_analysis_df = (
-        pid_view[
-            [
-                "ProductID",
-                "Product",
-                "Category",
-                "SubCategory",
-                "Brand",
-                "Gender",
-                "AgeGroup",
-                "UnitMRP",
-                "SOH",
-                "SalesQty",
-                "SalesMRP",
-                "NetSales",
-                "DiscountAmt",
-                "MonthlyRunRate",
-                "CoverMonths",
-                "TargetQty",
-                "ShortageQty",
-                "ExcessQty",
-                "Status",
-            ]
-        ]
-        .rename(
-            columns={
-                "AgeGroup": "AFS_Size",
-                "SOH": "SOH_Qty",
-                "SalesQty": "Sales_Qty",
-                "SalesMRP": "Gross_MRP",
-                "NetSales": "Net_Sales",
-                "DiscountAmt": "Discount_Rs",
-                "MonthlyRunRate": "Monthly_Avg_Qty",
-                "CoverMonths": "Cover_Mo",
-            }
-        )
-    )
-    pid_analysis_df["Discount_%"] = np.where(
-        pid_analysis_df["Gross_MRP"] > 0, pid_analysis_df["Discount_Rs"] / pid_analysis_df["Gross_MRP"] * 100, 0.0
-    )
-
-    if rank_mode == "Best Sellers (Top N)":
-        pid_display = pid_analysis_df.sort_values(["Net_Sales", "Sales_Qty"], ascending=False)
-    elif rank_mode == "Bottom Sellers (Bottom N)":
-        pid_display = pid_analysis_df.sort_values(["Sales_Qty", "Net_Sales", "SOH_Qty"], ascending=[True, True, False])
-    else:
-        pid_display = pid_analysis_df.sort_values(["Net_Sales", "SOH_Qty"], ascending=False)
-
-    if top_n_opt != "All":
-        pid_display = pid_display.head(int(top_n_opt))
-
-    st.caption(f"Showing {len(pid_display):,} ProductIDs out of {len(pid_analysis_df):,} matching rows.")
-    st.dataframe(
-        pid_display.style.format(
-            {
-                "UnitMRP": "Rs. {:,.0f}",
-                "SOH_Qty": "{:,.0f}",
-                "Sales_Qty": "{:,.0f}",
-                "Gross_MRP": "Rs. {:,.0f}",
-                "Net_Sales": "Rs. {:,.0f}",
-                "Discount_Rs": "Rs. {:,.0f}",
-                "Discount_%": "{:.1f}%",
-                "Monthly_Avg_Qty": "{:,.1f}",
-                "Cover_Mo": "{:.1f}",
-                "Target_Qty": "{:,.0f}",
-                "ShortageQty": "{:,.0f}",
-                "ExcessQty": "{:,.0f}",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
-    )
-
 # ================= TAB 8: AGEING (UNIFIED SHEET + CUMULATIVE + PRODUCTID TOP/BOTTOM) =================
 with tab_age:
     st.subheader("⏳ Ageing Analysis (Fresh + 0-30, 31-90, 91-180, 181-270, 271-365, 365+ Days & Sold-Out) — Unified View")
@@ -2124,7 +2022,7 @@ with tab_age:
         fig_b.update_layout(showlegend=False, height=340)
         st.plotly_chart(fig_b, use_container_width=True)
     with c_a2:
-        st.markdown("**2. Cumulative Ageing Thresholds (30+, 90+, 180+, 270+, 365+ Days)**")
+        st.markdown("**2. Cumulative Total Summary (> 30d, > 90d, > 180d, > 270d, > 365d — Running Total)**")
         st.dataframe(
             cum_age_df.style.format(
                 {
@@ -2609,7 +2507,7 @@ with tab_exp:
                 for r_idx, g_val in enumerate(s_df["GAP"], start=1):
                     ws.write(r_idx, gap_c, g_val, fmt_red)
 
-        pid_analysis_df.to_excel(writer, sheet_name="ProductID_Analysis", index=False)
+        age_pid_df.to_excel(writer, sheet_name="ProductID_Ageing_Analysis", index=False)
         cum_age_df.to_excel(writer, sheet_name="Ageing_Thresholds_30_365", index=False)
         unified_age_df.to_excel(writer, sheet_name="Ageing_Buckets_and_Sales", index=False)
         if not sold_not_in_age_df.empty:
