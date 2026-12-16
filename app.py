@@ -625,7 +625,7 @@ def normalize_sales_df(raw_df: pd.DataFrame) -> pd.DataFrame:
             "User",
         ],
     )
-    c_bill_no = find_col(df, ["BillNumber", "BillNo", "Bill No", "InvoiceNo", "InvoiceNo.", "Invoice No", "ReceiptNo", "VoucherNo"])
+    c_bill_no = find_col(df, ["BillNumber", "BillNo", "Bill No", "Bill_No", "Bill Number", "InvoiceNo", "InvoiceNo.", "Invoice No", "Invoice Number", "ReceiptNo", "VoucherNo"])
     c_pid = find_col(df, ["ProductID", "ProductId", "productID", "Product ID", "Product Id", "Product_ID", "SKU_ID", "SKU ID", "ItemID", "Item ID", "Item_ID"])
     c_prod = find_col(df, ["ProductName", "StyleCode", "ItemName", "SKU", "Product"])
     c_cat = find_col(df, ["CategoryName", "Category"])
@@ -656,7 +656,7 @@ def normalize_sales_df(raw_df: pd.DataFrame) -> pd.DataFrame:
 
     out["Store"] = get_col_series(df, c_store).fillna("").astype(str).str.strip() if c_store else ""
     out["Salesman"] = normalize_label(get_col_series(df, c_staff), "Unassigned") if c_staff else "Unassigned"
-    out["BillNo"] = get_col_series(df, c_bill_no).fillna("").astype(str).str.strip() if c_bill_no else ""
+    out["BillNo"] = get_col_series(df, c_bill_no).fillna("").astype(str).str.strip().str.upper().str.replace(r"\.0+$", "", regex=True) if c_bill_no else ""
     out["ProductID"] = clean_pid(get_col_series(df, c_pid)) if c_pid else ""
     out["Product"] = get_col_series(df, c_prod).fillna("Unknown SKU").astype(str).str.strip() if c_prod else "Unknown SKU"
     out["Category"] = normalize_label(get_col_series(df, c_cat), "Uncategorized") if c_cat else "Uncategorized"
@@ -2180,7 +2180,7 @@ with tab_age:
 
 # ================= TAB 9: SALESMAN PERFORMANCE =================
 with tab_staff:
-    st.subheader("🧑‍💼 Salesman Performance, Gift Certificate & Unified Category Contribution")
+    st.subheader("🧑‍💼 Salesman Performance & Unified Category Contribution")
 
     staff_sales_df = f_sales.copy()
     has_valid_dates = staff_sales_df["BillDate"].notna().any()
@@ -2219,6 +2219,15 @@ with tab_staff:
                 m_end = min(d_end, datetime.date(cur.year, cur.month, dim))
                 pro_rata_months += max(0, (m_end - m_start).days + 1) / dim
                 cur = datetime.date(cur.year + (1 if cur.month == 12 else 0), 1 if cur.month == 12 else cur.month + 1, 1)
+
+    # Store-wide totals in the selected date range (across ALL categories & ALL staff — zero bills missed)
+    all_store_bills_total = (
+        staff_sales_df["BillNo"][staff_sales_df["BillNo"] != ""].nunique()
+        if (staff_sales_df["BillNo"] != "").any()
+        else len(staff_sales_df)
+    )
+    all_store_qty_total = staff_sales_df["SalesQty"].sum()
+    all_store_mrp_total = staff_sales_df["SalesMRP"].sum()
 
     if selected_staff_cats:
         staff_sales_df = staff_sales_df[staff_sales_df["Category"].isin(selected_staff_cats)]
@@ -2309,47 +2318,8 @@ with tab_staff:
         hide_index=True,
     )
 
-    # Staff-Wise Gift Certificate Category Contribution (MRP & Qty vs Total Bills)
-    st.markdown("**2. Staff-Wise Gift Certificate Contribution (MRP, Qty & % of Total Bills)**")
-    gc_cat_mask = (
-        staff_sales_df["Category"].str.lower().str.contains("gift", na=False)
-        | staff_sales_df["SubCategory"].str.lower().str.contains("gift", na=False)
-    )
-    gc_df = staff_sales_df[gc_cat_mask].copy()
-    gc_staff = gc_df.groupby("Salesman", as_index=False).agg(
-        Gift_Cert_MRP_Rs=("SalesMRP", "sum"),
-        Gift_Cert_Net_Rs=("NetSales", "sum"),
-        Gift_Cert_Qty=("SalesQty", "sum"),
-        Gift_Cert_Bills=("BillNo", lambda x: x[x != ""].nunique() if (x != "").any() else len(x)),
-    )
-    gc_table = staff_leaderboard[["Salesman", "Gross_MRP_Rs", "Sales_Qty", "Unique_Bills"]].merge(gc_staff, on="Salesman", how="left").fillna(0)
-    gc_table["GC_MRP_%_of_Staff_MRP"] = np.where(gc_table["Gross_MRP_Rs"] > 0, gc_table["Gift_Cert_MRP_Rs"] / gc_table["Gross_MRP_Rs"] * 100, 0.0)
-    gc_table["GC_Qty_%_of_Total_Qty"] = np.where(store_period_qty > 0, gc_table["Gift_Cert_Qty"] / store_period_qty * 100, 0.0)
-    gc_table["GC_Bills_%_of_Staff_Bills"] = np.where(gc_table["Unique_Bills"] > 0, gc_table["Gift_Cert_Bills"] / gc_table["Unique_Bills"] * 100, 0.0)
-    gc_table["GC_Bills_%_of_Total_Bills"] = np.where(store_period_bills > 0, gc_table["Gift_Cert_Bills"] / store_period_bills * 100, 0.0)
-
-    st.dataframe(
-        gc_table.style.format(
-            {
-                "Gross_MRP_Rs": "Rs. {:,.0f}",
-                "Sales_Qty": "{:,.0f}",
-                "Unique_Bills": "{:,}",
-                "Gift_Cert_MRP_Rs": "Rs. {:,.0f}",
-                "Gift_Cert_Net_Rs": "Rs. {:,.0f}",
-                "Gift_Cert_Qty": "{:,.0f}",
-                "Gift_Cert_Bills": "{:,}",
-                "GC_MRP_%_of_Staff_MRP": "{:.2f}%",
-                "GC_Qty_%_of_Total_Qty": "{:.2f}%",
-                "GC_Bills_%_of_Staff_Bills": "{:.2f}%",
-                "GC_Bills_%_of_Total_Bills": "{:.2f}%",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    # 3. Unified Salesman x Category Contribution (NO UPT/ASP/AVPT here — pure Category Sales & Contribution % + Date Filter)
-    st.markdown("**3. Unified Salesman × Category Contribution (Pure Category Sale & Contribution % — All in One Sheet)**")
+    # 2. Unified Salesman x Category Contribution (NO UPT/ASP/AVPT here — pure Category Sales & Contribution % + Date Filter)
+    st.markdown("**2. Unified Salesman × Category Contribution (Pure Category Sale & Contribution % — All in One Sheet)**")
     staff_cat_raw = staff_sales_df.groupby(["Salesman", "Category"], as_index=False).agg(Net_Sales=("NetSales", "sum"))
     piv_net = staff_cat_raw.pivot(index="Salesman", columns="Category", values="Net_Sales").fillna(0)
     staff_totals = piv_net.sum(axis=1)
@@ -2513,7 +2483,6 @@ with tab_exp:
         if not sold_not_in_age_df.empty:
             sold_not_in_age_df.to_excel(writer, sheet_name="Sold_Not_In_Ageing", index=False)
         staff_leaderboard.to_excel(writer, sheet_name="Salesman_KPIs_and_Ach", index=False)
-        gc_table.to_excel(writer, sheet_name="Staff_Gift_Certificate", index=False)
         unified_staff_df.to_excel(writer, sheet_name="Salesman_Category_Unified", index=False)
         reorder_df.to_excel(writer, sheet_name="Priority_Replenishment", index=False)
         excess_df.to_excel(writer, sheet_name="Excess_and_180d_Ageing", index=False)
