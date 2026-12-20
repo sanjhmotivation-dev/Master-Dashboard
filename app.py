@@ -703,7 +703,7 @@ def normalize_sales_df(raw_df: pd.DataFrame) -> pd.DataFrame:
     if c_date:
         out["BillDate"] = parse_dates_safe(get_col_series(df, c_date))
     else:
-        out["BillDate"] = pd.NaT
+        out["BillDate"] = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
 
     if c_month:
         out["Month"] = get_col_series(df, c_month).fillna("Period").astype(str).str.strip()
@@ -1107,19 +1107,14 @@ with st.expander("📂 Data Files, Store Name, Analysis Date & Cover Rules (Clic
         apparel_target = st.number_input("Clothes & Shoes Target (Mo)", min_value=0.5, max_value=12.0, value=4.0, step=0.5)
         non_apparel_target = st.number_input("Non-Apparel Target (Mo)", min_value=0.5, max_value=12.0, value=2.5, step=0.5)
 
-samp_stock, samp_sales, samp_ageing, samp_ly_stock, samp_ly_sales = generate_sample_data()
 using_any_upload = any([stock_file, sales_file, ageing_file, ly_stock_file, ly_sales_file])
 
-raw_stock = read_uploaded_file(stock_file) if stock_file else samp_stock
-raw_sales = read_uploaded_file(sales_file) if sales_file else samp_sales
+raw_stock = read_uploaded_file(stock_file) if stock_file is not None else pd.DataFrame()
+raw_sales = read_uploaded_file(sales_file) if sales_file is not None else pd.DataFrame()
 
 if ageing_file is not None:
     raw_ageing = read_uploaded_file(ageing_file)
     ageing_source = f"Ageing: `{ageing_file.name}`"
-    has_separate_ageing = True
-elif stock_file is None:
-    raw_ageing = samp_ageing
-    ageing_source = "Ageing: Sample"
     has_separate_ageing = True
 else:
     raw_ageing = None
@@ -1129,18 +1124,12 @@ else:
 if ly_stock_file is not None:
     raw_ly_stock = read_uploaded_file(ly_stock_file)
     has_ly_stock = True
-elif not using_any_upload:
-    raw_ly_stock = samp_ly_stock
-    has_ly_stock = True
 else:
     raw_ly_stock = pd.DataFrame()
     has_ly_stock = False
 
 if ly_sales_file is not None:
     raw_ly_sales = read_uploaded_file(ly_sales_file)
-    has_ly_sales = True
-elif not using_any_upload:
-    raw_ly_sales = samp_ly_sales
     has_ly_sales = True
 else:
     raw_ly_sales = pd.DataFrame()
@@ -1209,13 +1198,15 @@ else:
 analysis_date_str = analysis_date.strftime("%d-%b-%Y")
 status_parts = [
     f"Analysis Date: **{analysis_date_str}**",
-    f"SOH: `{stock_file.name}`" if stock_file else "SOH: Sample",
-    f"Sales: `{sales_file.name}`" if sales_file else "Sales: Sample",
+    f"SOH: `{stock_file.name}`" if stock_file else "SOH: Not uploaded",
+    f"Sales: `{sales_file.name}`" if sales_file else "Sales: Not uploaded",
     ageing_source,
-    f"LY SOH: `{ly_stock_file.name}`" if ly_stock_file else ("LY SOH: Sample" if not using_any_upload else "LY SOH: Not uploaded"),
-    f"LY Sales: `{ly_sales_file.name}`" if ly_sales_file else ("LY Sales: Sample" if not using_any_upload else "LY Sales: Not uploaded"),
+    f"LY SOH: `{ly_stock_file.name}`" if ly_stock_file else "LY SOH: Not uploaded",
+    f"LY Sales: `{ly_sales_file.name}`" if ly_sales_file else "LY Sales: Not uploaded",
 ]
 st.info(" | ".join(status_parts))
+if not using_any_upload:
+    st.warning("⬆️ Koi file upload nahi hai — upar apni CSV/Excel reports upload karein tabhi data show hoga (no sample data loaded).")
 
 # ---------------------------------------------------------
 # GLOBAL FILTERS BAR (NO STORE FILTER, MULTI-SELECT EVERYWHERE)
