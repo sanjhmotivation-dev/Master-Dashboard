@@ -188,6 +188,27 @@ def is_excluded_merchandise(
     return mask
 
 
+def safe_merge(left: pd.DataFrame, right: pd.DataFrame, on: list[str] | str, how: str = "outer") -> pd.DataFrame:
+    """Merge DataFrames safely across Pandas 2.x/3.x and PyArrow string dtypes (prevents pa.chunked_array crash)."""
+    keys = [on] if isinstance(on, str) else list(on)
+    l_df = left.copy()
+    r_df = right.copy()
+    for k in keys:
+        if k in l_df.columns:
+            l_df[k] = pd.Series(
+                ["" if pd.isna(v) else str(v) for v in l_df[k].tolist()],
+                index=l_df.index,
+                dtype=object,
+            )
+        if k in r_df.columns:
+            r_df[k] = pd.Series(
+                ["" if pd.isna(v) else str(v) for v in r_df[k].tolist()],
+                index=r_df.index,
+                dtype=object,
+            )
+    return pd.merge(l_df, r_df, on=keys, how=how)
+
+
 def format_rs(val: float) -> str:
     if pd.isna(val) or val == 0:
         return "Rs. 0"
@@ -1299,8 +1320,8 @@ sls_grp = f_sales.groupby(GROUP_KEYS, as_index=False).agg(
     SaleUnitMRP=("MRP", "mean"),
 )
 
-merged = pd.merge(stk_grp, sls_grp, on=GROUP_KEYS, how="outer")
-merged = pd.merge(merged, age_grp, on=GROUP_KEYS, how="left").fillna(0)
+merged = safe_merge(stk_grp, sls_grp, on=GROUP_KEYS, how="outer")
+merged = safe_merge(merged, age_grp, on=GROUP_KEYS, how="left").fillna(0)
 
 merged["UnitMRP"] = np.where(merged["AvgMRP"] > 0, merged["AvgMRP"], merged["SaleUnitMRP"])
 merged["MonthlyRunRate"] = merged["SalesQty"] / max(sales_months_divisor, 1.0)
