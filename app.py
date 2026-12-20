@@ -114,6 +114,64 @@ def normalize_label(series: pd.Series, default: str = "") -> pd.Series:
     return s.str.title()
 
 
+def _canonical_text_key(val: str) -> str:
+    """Build a punctuation-, ampersand-, hyphen-, space-, and plural-insensitive matching key."""
+    s = str(val).lower().strip()
+    s = re.sub(r"[,&/_|\-]+", " ", s)
+    s = re.sub(r"\band\b", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    tokens = []
+    for tok in s.split():
+        if len(tok) > 3 and tok.endswith("ies"):
+            tok = tok[:-3] + "y"
+        elif len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+            tok = tok[:-1]
+        tokens.append(tok)
+    return "".join(tokens)
+
+
+def unify_label_variants(
+    dfs: list[pd.DataFrame],
+    cols: tuple[str, ...] = ("Category", "SubCategory", "Brand", "ProductType"),
+) -> None:
+    """Merge punctuation/comma/'&'/plural variants across ALL reports in-place (e.g. 'Short Skirt Jeans' == 'Shorts, Skirts & Jeans', 'Caps Mittens Booties' == 'Caps, Mittens & Booties')."""
+    for col in cols:
+        counts: dict[str, dict[str, int]] = {}
+        for df in dfs:
+            if df is None or df.empty or col not in df.columns:
+                continue
+            vc = df[col].dropna().astype(str).value_counts()
+            for val, cnt in vc.items():
+                key = _canonical_text_key(val)
+                if not key:
+                    continue
+                bucket = counts.setdefault(key, {})
+                bucket[val] = bucket.get(val, 0) + int(cnt)
+
+        mapping: dict[str, str] = {}
+        for key, variants in counts.items():
+            if len(variants) <= 1:
+                continue
+            # Prefer clean formatted display label (with '&' / ',' if present), then highest frequency
+            best_label = max(
+                variants.items(),
+                key=lambda kv: (
+                    1 if ("&" in kv[0]) else 0,
+                    1 if ("," in kv[0]) else 0,
+                    kv[1],
+                    len(kv[0]),
+                ),
+            )[0]
+            for v in variants:
+                if v != best_label:
+                    mapping[v] = best_label
+
+        if mapping:
+            for df in dfs:
+                if df is not None and not df.empty and col in df.columns:
+                    df[col] = df[col].replace(mapping)
+
+
 def is_excluded_merchandise(
     cat_series: pd.Series,
     subcat_series: pd.Series,
@@ -1097,6 +1155,12 @@ ly_sales_df = normalize_sales_df(raw_ly_sales) if (has_ly_sales and not raw_ly_s
 sales_df = enrich_via_product_id(sales_df, [stock_df, ly_stock_df], fill_gender=True, fill_age=True, fill_ptype=True)
 ly_sales_df = enrich_via_product_id(ly_sales_df, [ly_stock_df, stock_df], fill_gender=True, fill_age=True, fill_ptype=True)
 ageing_raw_norm = enrich_via_product_id(ageing_raw_norm, [stock_df, ly_stock_df], fill_gender=True, fill_age=True, fill_ptype=True)
+
+# Merge punctuation / comma / '&' / plural variants across all uploaded sheets (e.g. SubCategory names)
+unify_label_variants(
+    [stock_df, sales_df, ageing_raw_norm, ly_stock_df, ly_sales_df],
+    cols=("Category", "SubCategory", "Brand", "ProductType"),
+)
 
 # Reconcile uploaded Ageing file with TY SOH so Qty & MRP match 100% of current SOH, plus Fresh Stock
 if has_separate_ageing and not ageing_raw_norm.empty:
