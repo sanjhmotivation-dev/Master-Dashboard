@@ -2337,19 +2337,28 @@ with tab_staff:
         f"👤 Per-Staff Target: **{format_rs(per_staff_target)}**"
     )
 
-    staff_leaderboard = (
-        staff_sales_df.groupby("Salesman", as_index=False)
-        .agg(
-            Gross_MRP_Rs=("SalesMRP", "sum"),
-            Net_Sales_Rs=("NetSales", "sum"),
-            Discount_Rs=("DiscountAmt", "sum"),
-            Sales_Qty=("SalesQty", "sum"),
-            Unique_Bills=("BillNo", lambda x: x[x != ""].nunique() if (x != "").any() else len(x)),
+    if staff_sales_df.empty:
+        staff_leaderboard = pd.DataFrame(
+            columns=["Rank", "Salesman", "Gross_MRP_Rs", "Net_Sales_Rs", "Discount_Rs", "Sales_Qty", "Unique_Bills"]
         )
-        .sort_values("Net_Sales_Rs", ascending=False)
-        .reset_index(drop=True)
-    )
-    staff_leaderboard.insert(0, "Rank", range(1, len(staff_leaderboard) + 1))
+        for _nc in ("Gross_MRP_Rs", "Net_Sales_Rs", "Discount_Rs", "Sales_Qty", "Unique_Bills"):
+            staff_leaderboard[_nc] = staff_leaderboard[_nc].astype(float)
+    else:
+        staff_leaderboard = (
+            staff_sales_df.groupby("Salesman", as_index=False)
+            .agg(
+                Gross_MRP_Rs=("SalesMRP", "sum"),
+                Net_Sales_Rs=("NetSales", "sum"),
+                Discount_Rs=("DiscountAmt", "sum"),
+                Sales_Qty=("SalesQty", "sum"),
+                Unique_Bills=("BillNo", lambda x: int(x[x != ""].nunique()) if (x != "").any() else len(x)),
+            )
+            .sort_values("Net_Sales_Rs", ascending=False)
+            .reset_index(drop=True)
+        )
+        for _nc in ("Gross_MRP_Rs", "Net_Sales_Rs", "Discount_Rs", "Sales_Qty", "Unique_Bills"):
+            staff_leaderboard[_nc] = pd.to_numeric(staff_leaderboard[_nc], errors="coerce").fillna(0.0).astype(float)
+        staff_leaderboard.insert(0, "Rank", range(1, len(staff_leaderboard) + 1))
     staff_leaderboard["Discount_%"] = np.where(
         staff_leaderboard["Gross_MRP_Rs"] > 0, staff_leaderboard["Discount_Rs"] / staff_leaderboard["Gross_MRP_Rs"] * 100, 0.0
     )
@@ -2360,15 +2369,12 @@ with tab_staff:
     staff_leaderboard["Store_Share_%"] = np.where(
         store_period_net > 0, staff_leaderboard["Net_Sales_Rs"] / store_period_net * 100, 0.0
     )
-    staff_leaderboard["UPT"] = np.where(
-        staff_leaderboard["Unique_Bills"] > 0, staff_leaderboard["Sales_Qty"] / staff_leaderboard["Unique_Bills"], 0.0
-    )
-    staff_leaderboard["AVPT_Rs"] = np.where(
-        staff_leaderboard["Unique_Bills"] > 0, staff_leaderboard["Net_Sales_Rs"] / staff_leaderboard["Unique_Bills"], 0.0
-    )
-    staff_leaderboard["ASP_Rs"] = np.where(
-        staff_leaderboard["Sales_Qty"] > 0, staff_leaderboard["Net_Sales_Rs"] / staff_leaderboard["Sales_Qty"], 0.0
-    )
+    _ub = staff_leaderboard["Unique_Bills"].to_numpy(dtype=float)
+    _sq = staff_leaderboard["Sales_Qty"].to_numpy(dtype=float)
+    _ns = staff_leaderboard["Net_Sales_Rs"].to_numpy(dtype=float)
+    staff_leaderboard["UPT"] = np.where(_ub > 0, _sq / np.where(_ub > 0, _ub, 1.0), 0.0)
+    staff_leaderboard["AVPT_Rs"] = np.where(_ub > 0, _ns / np.where(_ub > 0, _ub, 1.0), 0.0)
+    staff_leaderboard["ASP_Rs"] = np.where(_sq > 0, _ns / np.where(_sq > 0, _sq, 1.0), 0.0)
 
     st.markdown("**1. Salesman Overall Ranking, Target Ach %, Discount % & Retail KPIs (UPT, AVPT, ASP)**")
     st.dataframe(
