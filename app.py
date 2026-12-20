@@ -1226,8 +1226,6 @@ status_parts = [
     f"LY Sales: `{ly_sales_file.name}`" if ly_sales_file else "LY Sales: Not uploaded",
 ]
 st.info(" | ".join(status_parts))
-if not using_any_upload:
-    st.warning("⬆️ Koi file upload nahi hai — upar apni CSV/Excel reports upload karein tabhi data show hoga (no sample data loaded).")
 
 # ---------------------------------------------------------
 # GLOBAL FILTERS BAR (NO STORE FILTER, MULTI-SELECT EVERYWHERE)
