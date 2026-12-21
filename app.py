@@ -2416,23 +2416,22 @@ with tab_staff:
         fmt_unified[f"{cat_col}_Contrib_%"] = "{:.1f}%"
     st.dataframe(unified_staff_df.style.format(fmt_unified), use_container_width=True, hide_index=True)
 
-    # 3. Staff-Wise Bill Slab & WOW Bill Report (Positive Value & Qty Bills Only — Counts Only, No %, No Filter)
+    # 3. Staff-Wise Bill Slab & WOW Bill Report (Exact Requested Column Order)
     st.divider()
-    st.markdown("**3. Staff-Wise Bill Slab & WOW Bill Report (Positive Value & Qty Bills Only)**")
+    st.markdown("**3. Staff-Wise Bill Slab & WOW Bill Report**")
 
     bill_summary_cols = [
         "Salesman",
-        "Total_Pos_Bills",
-        "WOW_Bills_>10K",
-        "Small_WOW_8K_to_10K",
-        "Small_WOW_>8K",
-        "Bills_<2K",
-        "Bills_<1K",
-        "Bills_<500",
-        "Single_Qty_Bills",
-        "Qty_2_Bills",
-        "Qty_3_Bills",
-        "Qty_4+_Bills",
+        "1 Qty Bills",
+        "2 Qty Bills",
+        "3 Qty Bills",
+        "4+ Qty Bills",
+        "Below 500 Rs.",
+        "Below 1000 Rs.",
+        "Below 2000 Rs.",
+        "8000 Rs.+",
+        "10000 Rs.+ (WOW)",
+        "Total Bills",
     ]
     bill_detail_cols = ["BillNo", "BillDate", "Salesman", "Bill_Qty", "Bill_MRP_Rs", "Bill_Net_Sales_Rs", "Categories"]
 
@@ -2463,36 +2462,34 @@ with tab_staff:
             pos_bill_df = _agg_bills[(_agg_bills["Bill_Net_Sales_Rs"] > 0) & (_agg_bills["Bill_Qty"] > 0)].copy()
 
             if not pos_bill_df.empty:
-                pos_bill_df["is_wow_10k"] = pos_bill_df["Bill_Net_Sales_Rs"] > 10000
-                pos_bill_df["is_small_wow_8_10k"] = (pos_bill_df["Bill_Net_Sales_Rs"] > 8000) & (pos_bill_df["Bill_Net_Sales_Rs"] <= 10000)
-                pos_bill_df["is_wow_8k_plus"] = pos_bill_df["Bill_Net_Sales_Rs"] > 8000
-                pos_bill_df["is_lt_2k"] = pos_bill_df["Bill_Net_Sales_Rs"] < 2000
-                pos_bill_df["is_lt_1k"] = pos_bill_df["Bill_Net_Sales_Rs"] < 1000
-                pos_bill_df["is_lt_500"] = pos_bill_df["Bill_Net_Sales_Rs"] < 500
-                pos_bill_df["is_single_qty"] = pos_bill_df["Bill_Qty"] == 1
-                pos_bill_df["is_qty_2"] = pos_bill_df["Bill_Qty"] == 2
-                pos_bill_df["is_qty_3"] = pos_bill_df["Bill_Qty"] == 3
-                pos_bill_df["is_qty_4_plus"] = pos_bill_df["Bill_Qty"] >= 4
+                pos_bill_df["q1"] = pos_bill_df["Bill_Qty"] == 1
+                pos_bill_df["q2"] = pos_bill_df["Bill_Qty"] == 2
+                pos_bill_df["q3"] = pos_bill_df["Bill_Qty"] == 3
+                pos_bill_df["q4p"] = pos_bill_df["Bill_Qty"] >= 4
+                pos_bill_df["lt_500"] = pos_bill_df["Bill_Net_Sales_Rs"] < 500
+                pos_bill_df["lt_1000"] = pos_bill_df["Bill_Net_Sales_Rs"] < 1000
+                pos_bill_df["lt_2000"] = pos_bill_df["Bill_Net_Sales_Rs"] < 2000
+                pos_bill_df["gt_8000"] = pos_bill_df["Bill_Net_Sales_Rs"] > 8000
+                pos_bill_df["gt_10000"] = pos_bill_df["Bill_Net_Sales_Rs"] > 10000
 
                 _w_grp = pos_bill_df.groupby("Salesman", as_index=False).agg(
-                    Total_Pos_Bills=("BillNo", "count"),
                     **{
-                        "WOW_Bills_>10K": ("is_wow_10k", "sum"),
-                        "Small_WOW_8K_to_10K": ("is_small_wow_8_10k", "sum"),
-                        "Small_WOW_>8K": ("is_wow_8k_plus", "sum"),
-                        "Bills_<2K": ("is_lt_2k", "sum"),
-                        "Bills_<1K": ("is_lt_1k", "sum"),
-                        "Bills_<500": ("is_lt_500", "sum"),
-                        "Single_Qty_Bills": ("is_single_qty", "sum"),
-                        "Qty_2_Bills": ("is_qty_2", "sum"),
-                        "Qty_3_Bills": ("is_qty_3", "sum"),
-                        "Qty_4+_Bills": ("is_qty_4_plus", "sum"),
-                    },
+                        "1 Qty Bills": ("q1", "sum"),
+                        "2 Qty Bills": ("q2", "sum"),
+                        "3 Qty Bills": ("q3", "sum"),
+                        "4+ Qty Bills": ("q4p", "sum"),
+                        "Below 500 Rs.": ("lt_500", "sum"),
+                        "Below 1000 Rs.": ("lt_1000", "sum"),
+                        "Below 2000 Rs.": ("lt_2000", "sum"),
+                        "8000 Rs.+": ("gt_8000", "sum"),
+                        "10000 Rs.+ (WOW)": ("gt_10000", "sum"),
+                        "Total Bills": ("BillNo", "count"),
+                    }
                 )
                 for _c in bill_summary_cols[1:]:
                     _w_grp[_c] = pd.to_numeric(_w_grp[_c], errors="coerce").fillna(0.0).astype(float)
 
-                _w_grp = _w_grp[bill_summary_cols].sort_values(["WOW_Bills_>10K", "Small_WOW_>8K", "Total_Pos_Bills"], ascending=False)
+                _w_grp = _w_grp[bill_summary_cols].sort_values(["10000 Rs.+ (WOW)", "8000 Rs.+", "Total Bills"], ascending=False)
                 _tot_row = pd.DataFrame(
                     [
                         {
