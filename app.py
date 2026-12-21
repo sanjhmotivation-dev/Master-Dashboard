@@ -2416,7 +2416,7 @@ with tab_staff:
         fmt_unified[f"{cat_col}_Contrib_%"] = "{:.1f}%"
     st.dataframe(unified_staff_df.style.format(fmt_unified), use_container_width=True, hide_index=True)
 
-    # 3. Staff-Wise Bill Slab & WOW Bill Report (Positive Value & Qty Bills Only)
+    # 3. Staff-Wise Bill Slab & WOW Bill Report (Positive Value & Qty Bills Only — Counts Only, No %, No Filter)
     st.divider()
     st.markdown("**3. Staff-Wise Bill Slab & WOW Bill Report (Positive Value & Qty Bills Only)**")
 
@@ -2424,22 +2424,15 @@ with tab_staff:
         "Salesman",
         "Total_Pos_Bills",
         "WOW_Bills_>10K",
-        "WOW_>10K_%",
         "Small_WOW_8K_to_10K",
         "Small_WOW_>8K",
-        "Small_WOW_>8K_%",
         "Bills_<2K",
-        "Bills_<2K_%",
         "Bills_<1K",
-        "Bills_<1K_%",
+        "Bills_<500",
         "Single_Qty_Bills",
-        "Single_Qty_%",
         "Qty_2_Bills",
-        "Qty_2_%",
         "Qty_3_Bills",
-        "Qty_3_%",
         "Qty_4+_Bills",
-        "Qty_4+_%",
     ]
     bill_detail_cols = ["BillNo", "BillDate", "Salesman", "Bill_Qty", "Bill_MRP_Rs", "Bill_Net_Sales_Rs", "Categories"]
 
@@ -2466,7 +2459,7 @@ with tab_staff:
             _agg_bills["Bill_MRP_Rs"] = pd.to_numeric(_agg_bills["Bill_MRP_Rs"], errors="coerce").fillna(0.0).astype(float)
             _agg_bills["Bill_Net_Sales_Rs"] = pd.to_numeric(_agg_bills["Bill_Net_Sales_Rs"], errors="coerce").fillna(0.0).astype(float)
 
-            # Strictly positive value AND positive qty bills only
+            # Strictly positive value AND positive qty bills only (non-merchandise already excluded)
             pos_bill_df = _agg_bills[(_agg_bills["Bill_Net_Sales_Rs"] > 0) & (_agg_bills["Bill_Qty"] > 0)].copy()
 
             if not pos_bill_df.empty:
@@ -2475,6 +2468,7 @@ with tab_staff:
                 pos_bill_df["is_wow_8k_plus"] = pos_bill_df["Bill_Net_Sales_Rs"] > 8000
                 pos_bill_df["is_lt_2k"] = pos_bill_df["Bill_Net_Sales_Rs"] < 2000
                 pos_bill_df["is_lt_1k"] = pos_bill_df["Bill_Net_Sales_Rs"] < 1000
+                pos_bill_df["is_lt_500"] = pos_bill_df["Bill_Net_Sales_Rs"] < 500
                 pos_bill_df["is_single_qty"] = pos_bill_df["Bill_Qty"] == 1
                 pos_bill_df["is_qty_2"] = pos_bill_df["Bill_Qty"] == 2
                 pos_bill_df["is_qty_3"] = pos_bill_df["Bill_Qty"] == 3
@@ -2488,145 +2482,32 @@ with tab_staff:
                         "Small_WOW_>8K": ("is_wow_8k_plus", "sum"),
                         "Bills_<2K": ("is_lt_2k", "sum"),
                         "Bills_<1K": ("is_lt_1k", "sum"),
+                        "Bills_<500": ("is_lt_500", "sum"),
                         "Single_Qty_Bills": ("is_single_qty", "sum"),
                         "Qty_2_Bills": ("is_qty_2", "sum"),
                         "Qty_3_Bills": ("is_qty_3", "sum"),
                         "Qty_4+_Bills": ("is_qty_4_plus", "sum"),
                     },
                 )
-                for _c in ("Total_Pos_Bills", "WOW_Bills_>10K", "Small_WOW_8K_to_10K", "Small_WOW_>8K", "Bills_<2K", "Bills_<1K", "Single_Qty_Bills", "Qty_2_Bills", "Qty_3_Bills", "Qty_4+_Bills"):
+                for _c in bill_summary_cols[1:]:
                     _w_grp[_c] = pd.to_numeric(_w_grp[_c], errors="coerce").fillna(0.0).astype(float)
 
-                _tot_b = _w_grp["Total_Pos_Bills"].to_numpy(dtype=float)
-                _denom = np.where(_tot_b > 0, _tot_b, 1.0)
-                _w_grp["WOW_>10K_%"] = np.where(_tot_b > 0, _w_grp["WOW_Bills_>10K"].to_numpy(dtype=float) / _denom * 100, 0.0)
-                _w_grp["Small_WOW_>8K_%"] = np.where(_tot_b > 0, _w_grp["Small_WOW_>8K"].to_numpy(dtype=float) / _denom * 100, 0.0)
-                _w_grp["Bills_<2K_%"] = np.where(_tot_b > 0, _w_grp["Bills_<2K"].to_numpy(dtype=float) / _denom * 100, 0.0)
-                _w_grp["Bills_<1K_%"] = np.where(_tot_b > 0, _w_grp["Bills_<1K"].to_numpy(dtype=float) / _denom * 100, 0.0)
-                _w_grp["Single_Qty_%"] = np.where(_tot_b > 0, _w_grp["Single_Qty_Bills"].to_numpy(dtype=float) / _denom * 100, 0.0)
-                _w_grp["Qty_2_%"] = np.where(_tot_b > 0, _w_grp["Qty_2_Bills"].to_numpy(dtype=float) / _denom * 100, 0.0)
-                _w_grp["Qty_3_%"] = np.where(_tot_b > 0, _w_grp["Qty_3_Bills"].to_numpy(dtype=float) / _denom * 100, 0.0)
-                _w_grp["Qty_4+_%"] = np.where(_tot_b > 0, _w_grp["Qty_4+_Bills"].to_numpy(dtype=float) / _denom * 100, 0.0)
-
                 _w_grp = _w_grp[bill_summary_cols].sort_values(["WOW_Bills_>10K", "Small_WOW_>8K", "Total_Pos_Bills"], ascending=False)
-
-                _t_all = float(_w_grp["Total_Pos_Bills"].sum())
-                _t_den = _t_all if _t_all > 0 else 1.0
                 _tot_row = pd.DataFrame(
                     [
                         {
                             "Salesman": "TOTAL (All Staff)",
-                            "Total_Pos_Bills": _t_all,
-                            "WOW_Bills_>10K": float(_w_grp["WOW_Bills_>10K"].sum()),
-                            "WOW_>10K_%": float(_w_grp["WOW_Bills_>10K"].sum()) / _t_den * 100 if _t_all > 0 else 0.0,
-                            "Small_WOW_8K_to_10K": float(_w_grp["Small_WOW_8K_to_10K"].sum()),
-                            "Small_WOW_>8K": float(_w_grp["Small_WOW_>8K"].sum()),
-                            "Small_WOW_>8K_%": float(_w_grp["Small_WOW_>8K"].sum()) / _t_den * 100 if _t_all > 0 else 0.0,
-                            "Bills_<2K": float(_w_grp["Bills_<2K"].sum()),
-                            "Bills_<2K_%": float(_w_grp["Bills_<2K"].sum()) / _t_den * 100 if _t_all > 0 else 0.0,
-                            "Bills_<1K": float(_w_grp["Bills_<1K"].sum()),
-                            "Bills_<1K_%": float(_w_grp["Bills_<1K"].sum()) / _t_den * 100 if _t_all > 0 else 0.0,
-                            "Single_Qty_Bills": float(_w_grp["Single_Qty_Bills"].sum()),
-                            "Single_Qty_%": float(_w_grp["Single_Qty_Bills"].sum()) / _t_den * 100 if _t_all > 0 else 0.0,
-                            "Qty_2_Bills": float(_w_grp["Qty_2_Bills"].sum()),
-                            "Qty_2_%": float(_w_grp["Qty_2_Bills"].sum()) / _t_den * 100 if _t_all > 0 else 0.0,
-                            "Qty_3_Bills": float(_w_grp["Qty_3_Bills"].sum()),
-                            "Qty_3_%": float(_w_grp["Qty_3_Bills"].sum()) / _t_den * 100 if _t_all > 0 else 0.0,
-                            "Qty_4+_Bills": float(_w_grp["Qty_4+_Bills"].sum()),
-                            "Qty_4+_%": float(_w_grp["Qty_4+_Bills"].sum()) / _t_den * 100 if _t_all > 0 else 0.0,
+                            **{c: float(_w_grp[c].sum()) for c in bill_summary_cols[1:]},
                         }
                     ]
                 )
                 wow_summary_df = pd.concat([_w_grp, _tot_row], ignore_index=True)
 
     st.dataframe(
-        wow_summary_df.style.format(
-            {
-                "Total_Pos_Bills": "{:,.0f}",
-                "WOW_Bills_>10K": "{:,.0f}",
-                "WOW_>10K_%": "{:.1f}%",
-                "Small_WOW_8K_to_10K": "{:,.0f}",
-                "Small_WOW_>8K": "{:,.0f}",
-                "Small_WOW_>8K_%": "{:.1f}%",
-                "Bills_<2K": "{:,.0f}",
-                "Bills_<2K_%": "{:.1f}%",
-                "Bills_<1K": "{:,.0f}",
-                "Bills_<1K_%": "{:.1f}%",
-                "Single_Qty_Bills": "{:,.0f}",
-                "Single_Qty_%": "{:.1f}%",
-                "Qty_2_Bills": "{:,.0f}",
-                "Qty_2_%": "{:.1f}%",
-                "Qty_3_Bills": "{:,.0f}",
-                "Qty_3_%": "{:.1f}%",
-                "Qty_4+_Bills": "{:,.0f}",
-                "Qty_4+_%": "{:.1f}%",
-            }
-        ),
+        wow_summary_df.style.format({c: "{:,.0f}" for c in bill_summary_cols[1:]}),
         use_container_width=True,
         hide_index=True,
     )
-
-    with st.expander("🧾 View Bill-Wise Details (Positive Bills Only)", expanded=False):
-        bd1, bd2 = st.columns([1.2, 1.2])
-        with bd1:
-            bd_staff_opts = sorted(pos_bill_df["Salesman"].dropna().astype(str).unique().tolist()) if not pos_bill_df.empty else []
-            bd_staff_sel = st.multiselect("Filter Salesman (Bill Details)", options=bd_staff_opts, default=[], key="bd_staff_ms")
-        with bd2:
-            bd_slab = st.selectbox(
-                "Filter Bill Slab",
-                options=[
-                    "All Positive Bills",
-                    "WOW (> Rs. 10,000)",
-                    "Small WOW (Rs. 8,001 - 10,000)",
-                    "All > Rs. 8,000",
-                    "Below Rs. 2,000",
-                    "Below Rs. 1,000",
-                    "Single Qty (Qty = 1)",
-                    "2 Qty (Qty = 2)",
-                    "3 Qty (Qty = 3)",
-                    "4+ Qty (Qty >= 4)",
-                ],
-                key="bd_slab_sel",
-            )
-        bd_view = pos_bill_df.copy()
-        if not bd_view.empty:
-            if bd_staff_sel:
-                bd_view = bd_view[bd_view["Salesman"].isin(bd_staff_sel)]
-            if bd_slab == "WOW (> Rs. 10,000)":
-                bd_view = bd_view[bd_view["Bill_Net_Sales_Rs"] > 10000]
-            elif bd_slab == "Small WOW (Rs. 8,001 - 10,000)":
-                bd_view = bd_view[(bd_view["Bill_Net_Sales_Rs"] > 8000) & (bd_view["Bill_Net_Sales_Rs"] <= 10000)]
-            elif bd_slab == "All > Rs. 8,000":
-                bd_view = bd_view[bd_view["Bill_Net_Sales_Rs"] > 8000]
-            elif bd_slab == "Below Rs. 2,000":
-                bd_view = bd_view[bd_view["Bill_Net_Sales_Rs"] < 2000]
-            elif bd_slab == "Below Rs. 1,000":
-                bd_view = bd_view[bd_view["Bill_Net_Sales_Rs"] < 1000]
-            elif bd_slab == "Single Qty (Qty = 1)":
-                bd_view = bd_view[bd_view["Bill_Qty"] == 1]
-            elif bd_slab == "2 Qty (Qty = 2)":
-                bd_view = bd_view[bd_view["Bill_Qty"] == 2]
-            elif bd_slab == "3 Qty (Qty = 3)":
-                bd_view = bd_view[bd_view["Bill_Qty"] == 3]
-            elif bd_slab == "4+ Qty (Qty >= 4)":
-                bd_view = bd_view[bd_view["Bill_Qty"] >= 4]
-            bd_view = bd_view[bill_detail_cols].sort_values("Bill_Net_Sales_Rs", ascending=False)
-            if "BillDate" in bd_view.columns and pd.api.types.is_datetime64_any_dtype(bd_view["BillDate"]):
-                bd_view["BillDate"] = bd_view["BillDate"].dt.strftime("%d-%b-%Y").fillna("")
-        else:
-            bd_view = pd.DataFrame(columns=bill_detail_cols)
-
-        st.dataframe(
-            bd_view.head(500).style.format(
-                {
-                    "Bill_Qty": "{:,.0f}",
-                    "Bill_MRP_Rs": "Rs. {:,.0f}",
-                    "Bill_Net_Sales_Rs": "Rs. {:,.0f}",
-                }
-            ),
-            use_container_width=True,
-            hide_index=True,
-        )
 
 # ================= TAB 10: ACTIONS (NO GUIDE BOX, STEP-BY-STEP ACTIONS, NO 'IST' WORD) =================
 with tab_act:
