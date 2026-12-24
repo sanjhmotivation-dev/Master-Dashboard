@@ -2416,12 +2416,12 @@ with tab_staff:
     active_staff_in_period = [s for s in staff_sales_df["Salesman"].unique() if str(s).strip().lower() not in ("unassigned", "nan", "")]
     auto_staff_cnt = max(1, len(active_staff_in_period) if active_staff_in_period else staff_sales_df["Salesman"].nunique())
 
-    # Target Input: Month-Wise Target (auto pro-rata by selected dates!) OR Total Period Target
+    # Target Input: Month-Wise Target OR Single Monthly Target (both auto pro-rata MTD Target by selected days!)
     tg1, tg2 = st.columns([1.45, 0.85])
     with tg1:
         target_input_mode = st.radio(
             "🎯 Target Input Type",
-            options=["Month-Wise Store Target (Auto Pro-Rata by Date)", "Total Period Store Target"],
+            options=["Month-Wise Store Target (Auto Pro-Rata by Date)", "Monthly Store Target (Auto Pro-Rata by Date)"],
             horizontal=True,
             key="tgt_mode_rad",
         )
@@ -2429,13 +2429,15 @@ with tab_staff:
         staff_count_for_target = st.number_input("Total Staff Count (Equal Split)", min_value=1, max_value=100, value=int(auto_staff_cnt), step=1)
 
     store_period_target = 0.0
+    full_month_store_target = 0.0
+    _total_dim_days = 0
     if target_input_mode.startswith("Month-Wise"):
         if has_valid_dates:
             _avail_months = sorted(f_sales["BillDate"].dropna().dt.strftime("%Y-%m").unique().tolist())
         else:
             _avail_months = [analysis_date.strftime("%Y-%m")]
         _init_tgt_df = pd.DataFrame({"Month": _avail_months, "Monthly_Target_Rs": [1500000.0] * len(_avail_months)})
-        st.caption("Har month ka apna Store Target dal dein — weekly ya custom date select karne par us month ke exact days ke hisab se target auto calculate ho jayega:")
+        st.caption("Har month ka full Store Target dal dein — MTD Target selected dates ke hisab se (Month Target ÷ Month Days × Selected Days) auto calculate hoga:")
         edited_tgts = st.data_editor(
             _init_tgt_df,
             column_config={
@@ -2452,41 +2454,48 @@ with tab_staff:
             end_m = datetime.date(d_end.year, d_end.month, 1)
             while cur <= end_m:
                 dim = calendar.monthrange(cur.year, cur.month)[1]
+                _total_dim_days += dim
                 m_start = max(d_start, cur)
                 m_end = min(d_end, datetime.date(cur.year, cur.month, dim))
                 days_in_m = max(0, (m_end - m_start).days + 1)
                 m_key = cur.strftime("%Y-%m")
-                store_period_target += _tgt_map.get(m_key, 0.0) * (days_in_m / dim)
+                _m_tgt = _tgt_map.get(m_key, 0.0)
+                full_month_store_target += _m_tgt
+                store_period_target += (_m_tgt / dim) * days_in_m
                 cur = datetime.date(cur.year + (1 if cur.month == 12 else 0), 1 if cur.month == 12 else cur.month + 1, 1)
         else:
-            store_period_target = sum(_tgt_map.values())
-    else:
-        store_period_target = st.number_input("Enter Total Period Store Target (Rs.)", min_value=0.0, value=1500000.0, step=50000.0)
-
-    if target_input_mode.startswith("Month-Wise"):
-        if d_start and d_end:
-            _cur_m = datetime.date(d_start.year, d_start.month, 1)
-            _end_m = datetime.date(d_end.year, d_end.month, 1)
-            _full_mo_sum = 0.0
-            while _cur_m <= _end_m:
-                _full_mo_sum += _tgt_map.get(_cur_m.strftime("%Y-%m"), 0.0)
-                _cur_m = datetime.date(_cur_m.year + (1 if _cur_m.month == 12 else 0), 1 if _cur_m.month == 12 else _cur_m.month + 1, 1)
-            full_month_store_target = _full_mo_sum
-        else:
             full_month_store_target = sum(_tgt_map.values())
+            store_period_target = full_month_store_target
     else:
-        full_month_store_target = store_period_target
+        _monthly_store_input = st.number_input("Enter Monthly Store Target (Rs.)", min_value=0.0, value=1500000.0, step=50000.0)
+        if d_start and d_end:
+            cur = datetime.date(d_start.year, d_start.month, 1)
+            end_m = datetime.date(d_end.year, d_end.month, 1)
+            while cur <= end_m:
+                dim = calendar.monthrange(cur.year, cur.month)[1]
+                _total_dim_days += dim
+                m_start = max(d_start, cur)
+                m_end = min(d_end, datetime.date(cur.year, cur.month, dim))
+                days_in_m = max(0, (m_end - m_start).days + 1)
+                full_month_store_target += _monthly_store_input
+                store_period_target += (_monthly_store_input / dim) * days_in_m
+                cur = datetime.date(cur.year + (1 if cur.month == 12 else 0), 1 if cur.month == 12 else cur.month + 1, 1)
+        else:
+            full_month_store_target = _monthly_store_input
+            store_period_target = _monthly_store_input * pro_rata_months
 
     per_staff_month_target = full_month_store_target / max(int(staff_count_for_target), 1)
     per_staff_target = store_period_target / max(int(staff_count_for_target), 1)
     store_period_net = float(staff_sales_df["NetSales"].sum()) if not staff_sales_df.empty else 0.0
     store_ach_pct = (store_period_net / store_period_target * 100) if store_period_target > 0 else 0.0
+    _days_lbl = f"{selected_days} / {_total_dim_days} days" if _total_dim_days > 0 else f"{selected_days} days"
 
     st.info(
-        f"📅 Period: **{selected_days} days** ({pro_rata_months:.2f} mo) | "
-        f"🏬 Store Target: **{format_rs(store_period_target)}** (Ach: **{store_ach_pct:.1f}%**) | "
-        f"👥 Staff Count: **{int(staff_count_for_target)}** | "
-        f"👤 Per-Staff Target: **{format_rs(per_staff_target)}**"
+        f"📅 Period: **{_days_lbl}** | "
+        f"🏬 Month Target: **{format_rs(full_month_store_target)}** | "
+        f"🎯 MTD Target: **{format_rs(store_period_target)}** (Ach: **{store_ach_pct:.1f}%**) | "
+        f"👥 Staff: **{int(staff_count_for_target)}** | "
+        f"👤 Per-Staff Month: **{format_rs(per_staff_month_target)}** | MTD: **{format_rs(per_staff_target)}**"
     )
 
     if staff_sales_df.empty:
