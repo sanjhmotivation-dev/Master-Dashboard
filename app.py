@@ -2559,41 +2559,37 @@ with tab_staff:
     staff_leaderboard["ASP_Rs"] = _asp
     staff_leaderboard["Sale Con.%"] = _share
 
-    # Auto-generated Staff-Specific Degrowth Reason & Remark (Uses TY Sales + TY SOH + Ageing when uploaded)
-    _has_soh = not stock_df.empty
-    _has_age = has_separate_ageing and (not ageing_raw_norm.empty)
+    # Auto-generated Staff-Specific Degrowth Reason & Remark (PURE SALES DATA ANALYSIS ONLY — No Ageing, No Category Shortfall)
     _avg_disc = float(staff_leaderboard["Discount%"].mean()) if not staff_leaderboard.empty else 0.0
     _avg_bills = float(staff_leaderboard["Total Bill"].mean()) if not staff_leaderboard.empty else 0.0
+    _avg_qty = float(staff_leaderboard["Total Qty"].mean()) if not staff_leaderboard.empty else 0.0
     _avg_asp = float(staff_leaderboard["ASP_Rs"].mean()) if not staff_leaderboard.empty else 0.0
-    _tgt_key_map_sp = {_canonical_text_key(k): v for k, v in CATEGORY_CONTRIB_TARGETS.items()}
 
-    # Pre-compute store-wide Category & SubCategory SOH shortage / stockout / 180+d signals
-    _cat_soh_info = {}
-    _sub_soh_info = {}
-    if _has_soh and not merged.empty:
-        for _cat, _cg in merged.groupby("Category"):
-            _soh_q = float(_cg["SOH"].sum())
-            _short_q = float(_cg["ShortageQty"].sum())
-            _stkout = int(((_cg["SOH"] == 0) & (_cg["SalesQty"] > 0)).sum())
-            _old180 = float(_cg["Old180Qty"].sum()) if _has_age else 0.0
-            _cat_soh_info[_cat] = {"soh": _soh_q, "short": _short_q, "stkout": _stkout, "old180": _old180}
-        for (_cat, _sub), _sg in merged.groupby(["Category", "SubCategory"]):
-            _sub_soh_info.setdefault(_cat, []).append(
-                {
-                    "sub": _sub,
-                    "soh": float(_sg["SOH"].sum()),
-                    "short": float(_sg["ShortageQty"].sum()),
-                    "stkout": int(((_sg["SOH"] == 0) & (_sg["SalesQty"] > 0)).sum()),
-                    "old180": float(_sg["Old180Qty"].sum()) if _has_age else 0.0,
-                    "sales": float(_sg["NetSales"].sum()),
-                }
-            )
-
-    # Store-wide subcategory share baseline per category
-    _store_cat_sub_sales = {}
+    # Pre-compute per-staff bill profile (positive bills only) for pure sales-data reasoning
+    _staff_bill_stats = {}
     if not staff_sales_df.empty:
-        for (_cat, _sub), _val in staff_sales_df.groupby(["Category", "SubCategory"])["NetSales"].sum().items():
-            _store_cat_sub_sales.setdefault(_cat, {})[_sub] = float(_val)
+        _sb = staff_sales_df.copy()
+        _sb["BillKey"] = _sb["BillNo"].astype(str).str.strip()
+        _sb = _sb[_sb["BillKey"] != ""]
+        if not _sb.empty:
+            _ba = _sb.groupby(["Salesman", "BillKey"], as_index=False).agg(
+                Qty=("SalesQty", "sum"),
+                Val=("NetSales", "sum"),
+            )
+            _ba = _ba[(_ba["Qty"] > 0) & (_ba["Val"] > 0)]
+            for _sm, _bg in _ba.groupby("Salesman"):
+                _tot = len(_bg)
+                _single = int((_bg["Qty"] == 1).sum())
+                _low1k = int((_bg["Val"] <= 1000).sum())
+                _big8k = int((_bg["Val"] > 8000).sum())
+                _staff_bill_stats[_sm] = {
+                    "tot": _tot,
+                    "single": _single,
+                    "single_pct": (_single / _tot * 100.0) if _tot > 0 else 0.0,
+                    "low1k": _low1k,
+                    "low1k_pct": (_low1k / _tot * 100.0) if _tot > 0 else 0.0,
+                    "big8k": _big8k,
+                }
 
     _deg_reasons = []
     _staff_remarks = []
@@ -2601,125 +2597,64 @@ with tab_staff:
     for _, sr in staff_leaderboard.iterrows():
         s_name = sr["Salesman"]
         mtd_ach = float(sr["MTD Ach%"])
-        gap = float(sr["Net Sale"]) - float(sr["MTD Target"])
+        mtd_tgt = float(sr["MTD Target"])
+        gap = float(sr["Net Sale"]) - mtd_tgt
         upt = float(sr["UPT"])
         avpt = float(sr["AVPT_Rs"])
         asp = float(sr["ASP_Rs"])
         bills = float(sr["Total Bill"])
+        qty = float(sr["Total Qty"])
         disc_p = float(sr["Discount%"])
         s_net = float(sr["Net Sale"])
+        bs = _staff_bill_stats.get(s_name, {"tot": 0, "single": 0, "single_pct": 0.0, "low1k": 0, "low1k_pct": 0.0, "big8k": 0})
 
-        s_df = staff_sales_df[staff_sales_df["Salesman"] == s_name]
-        s_cat_sales = s_df.groupby("Category")["NetSales"].sum().to_dict() if not s_df.empty else {}
-        s_cat_sub_sales = (
-            s_df.groupby(["Category", "SubCategory"])["NetSales"].sum().to_dict() if not s_df.empty else {}
-        )
-
-        # Find THIS staff's exact short categories vs Category Contribution % target
-        short_cats = []
-        for _cat, _tgt_pct in CATEGORY_CONTRIB_TARGETS.items():
-            if _tgt_pct <= 0:
-                continue
-            # Match canonical category name present in sales/stock
-            matched_name = None
-            for _k in set(s_cat_sales.keys()).union(set(_cat_soh_info.keys())):
-                if _canonical_text_key(_k) == _canonical_text_key(_cat):
-                    matched_name = _k
-                    break
-            if matched_name is None:
-                continue
-            actual_val = float(s_cat_sales.get(matched_name, 0.0))
-            actual_pct = (actual_val / s_net * 100.0) if s_net > 0 else 0.0
-            if actual_pct < _tgt_pct - 0.1:
-                short_cats.append((matched_name, actual_pct, _tgt_pct, _tgt_pct - actual_pct, actual_val))
-        short_cats.sort(key=lambda x: x[3], reverse=True)
-
-        # --- Build DEGROWTH REASON (Why this staff missed/achieved target + stock & ageing impact) ---
-        r_parts = []
-        if float(sr["MTD Target"]) > 0:
+        reasons = []
+        if mtd_tgt > 0:
             if mtd_ach >= 100:
-                r_parts.append(f"Achieved {mtd_ach:.0f}% of MTD target (+{format_rs(gap)}).")
+                reasons.append(f"Target achieved at {mtd_ach:.0f}% (+{format_rs(gap)}).")
             else:
-                r_parts.append(f"Missed MTD target by {format_rs(abs(gap))} ({mtd_ach:.0f}% achieved).")
+                reasons.append(f"Missed MTD target by {format_rs(abs(gap))} ({mtd_ach:.0f}% achieved).")
         else:
-            r_parts.append(f"Net sale recorded at {format_rs(s_net)}.")
+            reasons.append(f"Net sale recorded at {format_rs(s_net)}.")
 
-        kpi_drivers = []
+        gaps = []
+        actions = []
         if _avg_bills > 0 and bills < _avg_bills * 0.9:
-            kpi_drivers.append(f"fewer bills ({int(bills)} vs team avg {int(_avg_bills)})")
+            gaps.append(f"low bill count ({int(bills)} vs team avg {int(_avg_bills)})")
+            actions.append("increase customer conversion")
+        if _avg_qty > 0 and qty < _avg_qty * 0.9:
+            gaps.append(f"low qty sold ({int(qty)} vs avg {int(_avg_qty)})")
         if upt < 3.5:
-            kpi_drivers.append(f"low UPT ({upt:.2f} vs 3.5 target)")
+            gaps.append(f"low UPT ({upt:.2f} vs 3.5)")
+            actions.append("pitch add-on items to lift UPT above 3.5")
         if avpt < 2200:
-            kpi_drivers.append(f"low AVPT (Rs.{avpt:,.0f} vs Rs.2,200 target)")
+            gaps.append(f"low AVPT (Rs.{avpt:,.0f} vs Rs.2,200)")
+            actions.append("upsell higher-value options to lift AVPT above Rs.2,200")
         if _avg_asp > 0 and asp < _avg_asp * 0.92:
-            kpi_drivers.append(f"lower ASP (Rs.{asp:,.0f} vs avg Rs.{_avg_asp:,.0f})")
+            gaps.append(f"lower ASP (Rs.{asp:,.0f} vs avg Rs.{_avg_asp:,.0f})")
         if disc_p > _avg_disc + 2.0:
-            kpi_drivers.append(f"higher discounting ({disc_p:.1f}% vs avg { _avg_disc:.1f}%)")
-        if kpi_drivers:
-            r_parts.append("Key gaps: " + ", ".join(kpi_drivers) + ".")
+            gaps.append(f"high discount ({disc_p:.1f}% vs avg {_avg_disc:.1f}%)")
+            actions.append("reduce discount reliance and sell more full-price items")
+        if bs["tot"] > 0 and bs["single_pct"] >= 35.0:
+            gaps.append(f"high single-qty bills ({bs['single']}/{bs['tot']}, {bs['single_pct']:.0f}%)")
+            actions.append("convert single-qty bills into multi-item bills")
+        if bs["tot"] > 0 and bs["big8k"] == 0:
+            gaps.append("no Rs.8,000+ big bills")
+            actions.append("focus on building big-ticket bills")
 
-        if short_cats:
-            top_sc = short_cats[:2]
-            sc_desc = [f"{nm} ({ap:.1f}% vs {tp:.0f}% tgt)" for nm, ap, tp, _, _ in top_sc]
-            r_parts.append("Category shortfall in " + ", ".join(sc_desc) + ".")
-
-            # Tie directly to SOH stock gap & Ageing ONLY for THIS staff's short categories
-            if _has_soh:
-                stk_notes = []
-                for nm, _, _, _, _ in top_sc:
-                    si = _cat_soh_info.get(nm)
-                    if not si:
-                        continue
-                    bits = []
-                    if si["short"] > 0:
-                        bits.append(f"{int(si['short'])} Qty short")
-                    if si["stkout"] > 0:
-                        bits.append(f"{si['stkout']} stocked-out SKUs")
-                    if _has_age and si["old180"] > 0:
-                        bits.append(f"{int(si['old180'])} Qty aged >180d")
-                    if bits:
-                        stk_notes.append(f"{nm} ({', '.join(bits)})")
-                if stk_notes:
-                    r_parts.append("Stock/Ageing impact: " + "; ".join(stk_notes) + ".")
-        elif mtd_ach >= 100:
-            r_parts.append("Balanced category mix kept sales above target.")
-
-        _deg_reasons.append(" ".join(r_parts))
-
-        # --- Build REMARK (Exact Category & Sub-Category gap breakdown for immediate manager action) ---
-        rm_parts = []
-        if short_cats:
-            for nm, ap, tp, diff_p, _ in short_cats[:2]:
-                # Find weakest / store-selling subcategories in this category that this staff sold least
-                store_subs = _store_cat_sub_sales.get(nm, {})
-                missing_or_low_subs = []
-                for sub_n, st_val in sorted(store_subs.items(), key=lambda kv: kv[1], reverse=True):
-                    my_val = float(s_cat_sub_sales.get((nm, sub_n), 0.0))
-                    if my_val < (st_val / max(len(staff_leaderboard), 1)) * 0.65:
-                        missing_or_low_subs.append(sub_n)
-                    if len(missing_or_low_subs) >= 2:
-                        break
-                sub_detail = f" — focus on {', '.join(missing_or_low_subs)}" if missing_or_low_subs else ""
-
-                age_sub_note = ""
-                if _has_age and nm in _sub_soh_info:
-                    aged_subs = sorted(
-                        [x for x in _sub_soh_info[nm] if x["old180"] > 0],
-                        key=lambda x: x["old180"],
-                        reverse=True,
-                    )
-                    if aged_subs:
-                        age_sub_note = f" (push >180d stock in {aged_subs[0]['sub']}: {int(aged_subs[0]['old180'])} Qty)"
-
-                rm_parts.append(f"{nm} ({ap:.1f}% vs {tp:.0f}% tgt, -{diff_p:.1f}%){sub_detail}{age_sub_note}.")
+        if gaps:
+            reasons.append("Reason: " + ", ".join(gaps) + ".")
         else:
-            if not s_df.empty:
-                top_c = s_df.groupby("Category")["NetSales"].sum().sort_values(ascending=False).index[0]
-                rm_parts.append(f"All major category targets met; sustain momentum in {top_c} and push add-on billing.")
-            else:
-                rm_parts.append("No sales recorded in selected period.")
+            reasons.append("Strong bill conversion, UPT, and AVPT drove healthy sales.")
 
-        _staff_remarks.append(" ".join(rm_parts))
+        _deg_reasons.append(" ".join(reasons))
+
+        if actions:
+            _staff_remarks.append("Focus: " + "; ".join(actions[:3]).capitalize() + ".")
+        elif mtd_ach >= 100:
+            _staff_remarks.append("Maintain strong momentum on bill conversion, UPT, and high-value billing.")
+        else:
+            _staff_remarks.append("Increase daily billing pace to close the remaining target gap.")
 
     staff_leaderboard["Degrowth Reason"] = _deg_reasons
     staff_leaderboard["Remark"] = _staff_remarks
@@ -2789,7 +2724,7 @@ with tab_staff:
 
     # 2. Salesman x Category Contribution (Per-Category Net Sale + Target % Contrib, NO Total Net Sale column)
     st.divider()
-    st.markdown("**2. Salesman × Category Contribution (Category Net Sale & Target % — Highlight if < Target %)**")
+    st.markdown("**2. Salesman Category Contribution Report**")
     if not staff_sales_df.empty:
         _tgt_key_map = {_canonical_text_key(k): v for k, v in CATEGORY_CONTRIB_TARGETS.items()}
         staff_cat_raw = staff_sales_df.groupby(["Salesman", "Category"], as_index=False).agg(Net_Sales=("NetSales", "sum"))
@@ -2814,7 +2749,7 @@ with tab_staff:
             fmt_unified[_sale_col] = "Rs. {:,.0f}"
             fmt_unified[_pct_col] = "{:.1f}%"
 
-        unified_staff_disp = pd.concat([unified_staff_df, pd.DataFrame([_target_summary_row])], ignore_index=True)
+        unified_staff_disp = pd.concat([pd.DataFrame([_target_summary_row]), unified_staff_df], ignore_index=True)
 
         def _cat_cell_css(col, val, row):
             if str(row.get("Salesman", "")) == "TARGET %":
