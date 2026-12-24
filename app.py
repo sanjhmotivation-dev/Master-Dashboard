@@ -2559,59 +2559,170 @@ with tab_staff:
     staff_leaderboard["ASP_Rs"] = _asp
     staff_leaderboard["Sale Con.%"] = _share
 
-    # Auto-generated Remark & Action Plan in simple, clear English (sales + KPIs + TY SOH stock check)
+    # Auto-generated Staff-Specific Degrowth Reason & Remark (Uses TY Sales + TY SOH + Ageing when uploaded)
+    _has_soh = not stock_df.empty
+    _has_age = has_separate_ageing and (not ageing_raw_norm.empty)
     _avg_disc = float(staff_leaderboard["Discount%"].mean()) if not staff_leaderboard.empty else 0.0
-    _stk_short_cats, _stk_exc_cats = [], []
-    if not merged.empty:
-        _cs_short = merged.groupby("Category")["ShortageQty"].sum().sort_values(ascending=False)
-        _stk_short_cats = [k for k, v in _cs_short.head(2).items() if v > 0]
-        _cs_exc = merged.groupby("Category")["ExcessQty"].sum().sort_values(ascending=False)
-        _stk_exc_cats = [k for k, v in _cs_exc.head(2).items() if v > 0]
+    _avg_bills = float(staff_leaderboard["Total Bill"].mean()) if not staff_leaderboard.empty else 0.0
+    _avg_asp = float(staff_leaderboard["ASP_Rs"].mean()) if not staff_leaderboard.empty else 0.0
+    _tgt_key_map_sp = {_canonical_text_key(k): v for k, v in CATEGORY_CONTRIB_TARGETS.items()}
 
+    # Pre-compute store-wide Category & SubCategory SOH shortage / stockout / 180+d signals
+    _cat_soh_info = {}
+    _sub_soh_info = {}
+    if _has_soh and not merged.empty:
+        for _cat, _cg in merged.groupby("Category"):
+            _soh_q = float(_cg["SOH"].sum())
+            _short_q = float(_cg["ShortageQty"].sum())
+            _stkout = int(((_cg["SOH"] == 0) & (_cg["SalesQty"] > 0)).sum())
+            _old180 = float(_cg["Old180Qty"].sum()) if _has_age else 0.0
+            _cat_soh_info[_cat] = {"soh": _soh_q, "short": _short_q, "stkout": _stkout, "old180": _old180}
+        for (_cat, _sub), _sg in merged.groupby(["Category", "SubCategory"]):
+            _sub_soh_info.setdefault(_cat, []).append(
+                {
+                    "sub": _sub,
+                    "soh": float(_sg["SOH"].sum()),
+                    "short": float(_sg["ShortageQty"].sum()),
+                    "stkout": int(((_sg["SOH"] == 0) & (_sg["SalesQty"] > 0)).sum()),
+                    "old180": float(_sg["Old180Qty"].sum()) if _has_age else 0.0,
+                    "sales": float(_sg["NetSales"].sum()),
+                }
+            )
+
+    # Store-wide subcategory share baseline per category
+    _store_cat_sub_sales = {}
+    if not staff_sales_df.empty:
+        for (_cat, _sub), _val in staff_sales_df.groupby(["Category", "SubCategory"])["NetSales"].sum().items():
+            _store_cat_sub_sales.setdefault(_cat, {})[_sub] = float(_val)
+
+    _deg_reasons = []
     _staff_remarks = []
+
     for _, sr in staff_leaderboard.iterrows():
         s_name = sr["Salesman"]
         mtd_ach = float(sr["MTD Ach%"])
         gap = float(sr["Net Sale"]) - float(sr["MTD Target"])
         upt = float(sr["UPT"])
         avpt = float(sr["AVPT_Rs"])
+        asp = float(sr["ASP_Rs"])
+        bills = float(sr["Total Bill"])
         disc_p = float(sr["Discount%"])
+        s_net = float(sr["Net Sale"])
 
         s_df = staff_sales_df[staff_sales_df["Salesman"] == s_name]
-        top_cat_str, low_cat_str = "", ""
-        if not s_df.empty:
-            c_g = s_df.groupby("Category")["NetSales"].sum().sort_values(ascending=False)
-            if not c_g.empty:
-                top_cat_str = f"{c_g.index[0]} ({format_rs(c_g.iloc[0])})"
-            if len(c_g) > 1:
-                low_cat_str = str(c_g.index[-1])
+        s_cat_sales = s_df.groupby("Category")["NetSales"].sum().to_dict() if not s_df.empty else {}
+        s_cat_sub_sales = (
+            s_df.groupby(["Category", "SubCategory"])["NetSales"].sum().to_dict() if not s_df.empty else {}
+        )
 
-        notes = []
-        if mtd_ach >= 100:
-            notes.append(f"MTD Target achieved at {mtd_ach:.0f}% (+{format_rs(gap)}).")
+        # Find THIS staff's exact short categories vs Category Contribution % target
+        short_cats = []
+        for _cat, _tgt_pct in CATEGORY_CONTRIB_TARGETS.items():
+            if _tgt_pct <= 0:
+                continue
+            # Match canonical category name present in sales/stock
+            matched_name = None
+            for _k in set(s_cat_sales.keys()).union(set(_cat_soh_info.keys())):
+                if _canonical_text_key(_k) == _canonical_text_key(_cat):
+                    matched_name = _k
+                    break
+            if matched_name is None:
+                continue
+            actual_val = float(s_cat_sales.get(matched_name, 0.0))
+            actual_pct = (actual_val / s_net * 100.0) if s_net > 0 else 0.0
+            if actual_pct < _tgt_pct - 0.1:
+                short_cats.append((matched_name, actual_pct, _tgt_pct, _tgt_pct - actual_pct, actual_val))
+        short_cats.sort(key=lambda x: x[3], reverse=True)
+
+        # --- Build DEGROWTH REASON (Why this staff missed/achieved target + stock & ageing impact) ---
+        r_parts = []
+        if float(sr["MTD Target"]) > 0:
+            if mtd_ach >= 100:
+                r_parts.append(f"Achieved {mtd_ach:.0f}% of MTD target (+{format_rs(gap)}).")
+            else:
+                r_parts.append(f"Missed MTD target by {format_rs(abs(gap))} ({mtd_ach:.0f}% achieved).")
         else:
-            notes.append(f"MTD Target short at {mtd_ach:.0f}% (gap {format_rs(gap)}).")
+            r_parts.append(f"Net sale recorded at {format_rs(s_net)}.")
 
-        if top_cat_str:
-            notes.append(f"Strongest category: {top_cat_str}.")
-        if low_cat_str:
-            notes.append(f"Needs focus in: {low_cat_str}.")
-
+        kpi_drivers = []
+        if _avg_bills > 0 and bills < _avg_bills * 0.9:
+            kpi_drivers.append(f"fewer bills ({int(bills)} vs team avg {int(_avg_bills)})")
         if upt < 3.5:
-            notes.append(f"UPT is below 3.5 ({upt:.2f}) — pitch add-ons and combo packs at billing.")
+            kpi_drivers.append(f"low UPT ({upt:.2f} vs 3.5 target)")
         if avpt < 2200:
-            notes.append(f"AVPT is below Rs. 2,200 (Rs. {avpt:,.0f}) — show higher-MRP options and upsell.")
+            kpi_drivers.append(f"low AVPT (Rs.{avpt:,.0f} vs Rs.2,200 target)")
+        if _avg_asp > 0 and asp < _avg_asp * 0.92:
+            kpi_drivers.append(f"lower ASP (Rs.{asp:,.0f} vs avg Rs.{_avg_asp:,.0f})")
         if disc_p > _avg_disc + 2.0:
-            notes.append(f"Discount is high ({disc_p:.1f}% vs team avg {_avg_disc:.1f}%) — push full-price fresh stock.")
+            kpi_drivers.append(f"higher discounting ({disc_p:.1f}% vs avg { _avg_disc:.1f}%)")
+        if kpi_drivers:
+            r_parts.append("Key gaps: " + ", ".join(kpi_drivers) + ".")
 
-        if mtd_ach < 100 and _stk_short_cats:
-            notes.append(f"TY SOH check: shortage in {', '.join(_stk_short_cats)} — follow up on replenishment.")
-        elif _stk_exc_cats:
-            notes.append(f"Action: push excess TY SOH stock in {', '.join(_stk_exc_cats)}.")
+        if short_cats:
+            top_sc = short_cats[:2]
+            sc_desc = [f"{nm} ({ap:.1f}% vs {tp:.0f}% tgt)" for nm, ap, tp, _, _ in top_sc]
+            r_parts.append("Category shortfall in " + ", ".join(sc_desc) + ".")
 
-        _staff_remarks.append(" ".join(notes))
+            # Tie directly to SOH stock gap & Ageing ONLY for THIS staff's short categories
+            if _has_soh:
+                stk_notes = []
+                for nm, _, _, _, _ in top_sc:
+                    si = _cat_soh_info.get(nm)
+                    if not si:
+                        continue
+                    bits = []
+                    if si["short"] > 0:
+                        bits.append(f"{int(si['short'])} Qty short")
+                    if si["stkout"] > 0:
+                        bits.append(f"{si['stkout']} stocked-out SKUs")
+                    if _has_age and si["old180"] > 0:
+                        bits.append(f"{int(si['old180'])} Qty aged >180d")
+                    if bits:
+                        stk_notes.append(f"{nm} ({', '.join(bits)})")
+                if stk_notes:
+                    r_parts.append("Stock/Ageing impact: " + "; ".join(stk_notes) + ".")
+        elif mtd_ach >= 100:
+            r_parts.append("Balanced category mix kept sales above target.")
 
-    staff_leaderboard["Remark & Action Plan"] = _staff_remarks
+        _deg_reasons.append(" ".join(r_parts))
+
+        # --- Build REMARK (Exact Category & Sub-Category gap breakdown for immediate manager action) ---
+        rm_parts = []
+        if short_cats:
+            for nm, ap, tp, diff_p, _ in short_cats[:2]:
+                # Find weakest / store-selling subcategories in this category that this staff sold least
+                store_subs = _store_cat_sub_sales.get(nm, {})
+                missing_or_low_subs = []
+                for sub_n, st_val in sorted(store_subs.items(), key=lambda kv: kv[1], reverse=True):
+                    my_val = float(s_cat_sub_sales.get((nm, sub_n), 0.0))
+                    if my_val < (st_val / max(len(staff_leaderboard), 1)) * 0.65:
+                        missing_or_low_subs.append(sub_n)
+                    if len(missing_or_low_subs) >= 2:
+                        break
+                sub_detail = f" — focus on {', '.join(missing_or_low_subs)}" if missing_or_low_subs else ""
+
+                age_sub_note = ""
+                if _has_age and nm in _sub_soh_info:
+                    aged_subs = sorted(
+                        [x for x in _sub_soh_info[nm] if x["old180"] > 0],
+                        key=lambda x: x["old180"],
+                        reverse=True,
+                    )
+                    if aged_subs:
+                        age_sub_note = f" (push >180d stock in {aged_subs[0]['sub']}: {int(aged_subs[0]['old180'])} Qty)"
+
+                rm_parts.append(f"{nm} ({ap:.1f}% vs {tp:.0f}% tgt, -{diff_p:.1f}%){sub_detail}{age_sub_note}.")
+        else:
+            if not s_df.empty:
+                top_c = s_df.groupby("Category")["NetSales"].sum().sort_values(ascending=False).index[0]
+                rm_parts.append(f"All major category targets met; sustain momentum in {top_c} and push add-on billing.")
+            else:
+                rm_parts.append("No sales recorded in selected period.")
+
+        _staff_remarks.append(" ".join(rm_parts))
+
+    staff_leaderboard["Degrowth Reason"] = _deg_reasons
+    staff_leaderboard["Remark"] = _staff_remarks
 
     _sp_cols = [
         "Rank",
@@ -2630,7 +2741,8 @@ with tab_staff:
         "AVPT_Rs",
         "ASP_Rs",
         "Sale Con.%",
-        "Remark & Action Plan",
+        "Degrowth Reason",
+        "Remark",
     ]
     staff_perf_disp = staff_leaderboard[_sp_cols].copy()
 
@@ -2649,7 +2761,6 @@ with tab_staff:
             return "background:#fecdd3;color:#9f1239;font-weight:700;"
         if col == "Net Sale" and v < 0:
             return "background:#fecdd3;color:#9f1239;font-weight:700;"
-        # Explicitly DO NOT highlight Month Ach%
         return ""
 
     render_wrapped_table(
@@ -2672,8 +2783,8 @@ with tab_staff:
         },
         row_bg_fn=None,
         cell_style_fn=_sp_cell_css,
-        header_bg_fn=lambda c: "#fff3e0" if c == "Remark & Action Plan" else "#f1f5f9",
-        remark_cols={"Remark & Action Plan"},
+        header_bg_fn=lambda c: "#fff3e0" if c in ("Degrowth Reason", "Remark") else ("#eef2f7" if c in ("Rank", "Salesman") else "#f8fafc"),
+        remark_cols={"Degrowth Reason", "Remark"},
     )
 
     # 2. Salesman x Category Contribution (Per-Category Net Sale + Target % Contrib, NO Total Net Sale column)
