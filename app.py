@@ -2591,6 +2591,14 @@ with tab_staff:
                     "big8k": _big8k,
                 }
 
+    # Pre-compute store-wide Category & SubCategory sales baseline for Remark gap note
+    _store_cat_sub_map = {}
+    _store_cats_set = set()
+    if not staff_sales_df.empty:
+        _store_cats_set = set(staff_sales_df["Category"].dropna().astype(str).unique().tolist())
+        for (_c_nm, _sc_nm), _val in staff_sales_df.groupby(["Category", "SubCategory"])["NetSales"].sum().items():
+            _store_cat_sub_map.setdefault(_c_nm, {})[_sc_nm] = float(_val)
+
     _deg_reasons = []
     _staff_remarks = []
 
@@ -2613,48 +2621,81 @@ with tab_staff:
             if mtd_ach >= 100:
                 reasons.append(f"Target achieved at {mtd_ach:.0f}% (+{format_rs(gap)}).")
             else:
-                reasons.append(f"Missed MTD target by {format_rs(abs(gap))} ({mtd_ach:.0f}% achieved).")
+                reasons.append(f"Target missed by {format_rs(abs(gap))} ({mtd_ach:.0f}% done).")
         else:
-            reasons.append(f"Net sale recorded at {format_rs(s_net)}.")
+            reasons.append(f"Total net sale is {format_rs(s_net)}.")
 
         gaps = []
         actions = []
         if _avg_bills > 0 and bills < _avg_bills * 0.9:
-            gaps.append(f"low bill count ({int(bills)} vs team avg {int(_avg_bills)})")
-            actions.append("increase customer conversion")
+            gaps.append(f"fewer bills ({int(bills)} vs team avg {int(_avg_bills)})")
+            actions.append("make more bills")
         if _avg_qty > 0 and qty < _avg_qty * 0.9:
-            gaps.append(f"low qty sold ({int(qty)} vs avg {int(_avg_qty)})")
+            gaps.append(f"fewer items sold ({int(qty)} vs avg {int(_avg_qty)})")
         if upt < 3.5:
             gaps.append(f"low UPT ({upt:.2f} vs 3.5)")
-            actions.append("pitch add-on items to lift UPT above 3.5")
+            actions.append("add extra items to push UPT above 3.5")
         if avpt < 2200:
-            gaps.append(f"low AVPT (Rs.{avpt:,.0f} vs Rs.2,200)")
-            actions.append("upsell higher-value options to lift AVPT above Rs.2,200")
+            gaps.append(f"low bill value (AVPT Rs.{avpt:,.0f} vs Rs.2,200)")
+            actions.append("suggest higher-price items to push AVPT above Rs.2,200")
         if _avg_asp > 0 and asp < _avg_asp * 0.92:
-            gaps.append(f"lower ASP (Rs.{asp:,.0f} vs avg Rs.{_avg_asp:,.0f})")
+            gaps.append(f"low average item price (Rs.{asp:,.0f} vs avg Rs.{_avg_asp:,.0f})")
         if disc_p > _avg_disc + 2.0:
-            gaps.append(f"high discount ({disc_p:.1f}% vs avg {_avg_disc:.1f}%)")
-            actions.append("reduce discount reliance and sell more full-price items")
+            gaps.append(f"more discount given ({disc_p:.1f}% vs avg {_avg_disc:.1f}%)")
+            actions.append("give less discount and sell more full-price items")
         if bs["tot"] > 0 and bs["single_pct"] >= 35.0:
-            gaps.append(f"high single-qty bills ({bs['single']}/{bs['tot']}, {bs['single_pct']:.0f}%)")
-            actions.append("convert single-qty bills into multi-item bills")
+            gaps.append(f"many 1-item bills ({bs['single']} out of {bs['tot']}, {bs['single_pct']:.0f}%)")
+            actions.append("turn 1-item bills into multi-item bills")
         if bs["tot"] > 0 and bs["big8k"] == 0:
-            gaps.append("no Rs.8,000+ big bills")
-            actions.append("focus on building big-ticket bills")
+            gaps.append("no big bills above Rs.8,000")
+            actions.append("make big bills above Rs.8,000")
 
         if gaps:
-            reasons.append("Reason: " + ", ".join(gaps) + ".")
+            reasons.append("Main reasons are " + ", ".join(gaps) + ".")
         else:
-            reasons.append("Strong bill conversion, UPT, and AVPT drove healthy sales.")
+            reasons.append("Good number of bills, UPT, and bill value helped keep sales strong.")
 
         _deg_reasons.append(" ".join(reasons))
 
         if actions:
-            _staff_remarks.append("Focus: " + "; ".join(actions[:3]).capitalize() + ".")
+            _base_rm = "Please " + ", ".join(actions[:3]) + "."
         elif mtd_ach >= 100:
-            _staff_remarks.append("Maintain strong momentum on bill conversion, UPT, and high-value billing.")
+            _base_rm = "Keep doing well in bills, UPT, and big-value sales."
         else:
-            _staff_remarks.append("Increase daily billing pace to close the remaining target gap.")
+            _base_rm = "Make more bills every day to reach the target."
+
+        # Append THIS staff's Category & Sub-Category gap vs CATEGORY_CONTRIB_TARGETS (easy English, no colons/semicolons)
+        _s_df_rm = staff_sales_df[staff_sales_df["Salesman"] == s_name]
+        _s_cat_val = _s_df_rm.groupby("Category")["NetSales"].sum().to_dict() if not _s_df_rm.empty else {}
+        _s_sub_val = _s_df_rm.groupby(["Category", "SubCategory"])["NetSales"].sum().to_dict() if not _s_df_rm.empty else {}
+        _n_staff = max(len(staff_leaderboard), 1)
+        _short_rm = []
+        for _tc_name, _t_pct in CATEGORY_CONTRIB_TARGETS.items():
+            if _t_pct <= 0:
+                continue
+            _matched_c = next((c for c in _store_cats_set if _canonical_text_key(c) == _canonical_text_key(_tc_name)), None)
+            if not _matched_c:
+                continue
+            _act_pct = (float(_s_cat_val.get(_matched_c, 0.0)) / s_net * 100.0) if s_net > 0 else 0.0
+            if _act_pct < _t_pct - 0.1:
+                _short_rm.append((_matched_c, _act_pct, _t_pct, _t_pct - _act_pct))
+        _short_rm.sort(key=lambda x: x[3], reverse=True)
+
+        if _short_rm:
+            _gap_bits = []
+            for _mc, _ap, _tp, _ in _short_rm[:2]:
+                _sub_dict = _store_cat_sub_map.get(_mc, {})
+                _low_subs = []
+                for _sn, _sv in sorted(_sub_dict.items(), key=lambda kv: kv[1], reverse=True):
+                    if float(_s_sub_val.get((_mc, _sn), 0.0)) < (_sv / _n_staff) * 0.65:
+                        _low_subs.append(_sn)
+                    if len(_low_subs) >= 2:
+                        break
+                _sub_txt = f", focus on {', '.join(_low_subs)}" if _low_subs else ""
+                _gap_bits.append(f"{_mc} ({_ap:.1f}% vs {_tp:.0f}% target{_sub_txt})")
+            _base_rm = f"{_base_rm} Low sales in " + " and ".join(_gap_bits) + "."
+
+        _staff_remarks.append(_base_rm)
 
     staff_leaderboard["Degrowth Reason"] = _deg_reasons
     staff_leaderboard["Remark"] = _staff_remarks
