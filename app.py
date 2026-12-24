@@ -1,5 +1,6 @@
 import calendar
 import datetime
+import html
 import io
 import re
 import numpy as np
@@ -207,6 +208,88 @@ def safe_merge(left: pd.DataFrame, right: pd.DataFrame, on: list[str] | str, how
                 dtype=object,
             )
     return pd.merge(l_df, r_df, on=keys, how=how)
+
+
+def render_wrapped_table(
+    df: pd.DataFrame,
+    fmt_map: dict[str, str] | None = None,
+    row_bg_fn=None,
+    cell_style_fn=None,
+    header_bg_fn=None,
+    remark_cols: set[str] | None = None,
+    max_height_px: int = 560,
+) -> None:
+    """Render a clean scrollable HTML table where every Remark / comment wraps 100% visibly without truncation."""
+    if df is None or df.empty:
+        st.info("No data available.")
+        return
+    fmt_map = fmt_map or {}
+    remark_cols = remark_cols or set()
+
+    ths = []
+    for col in df.columns:
+        hbg = header_bg_fn(col) if header_bg_fn else "#f1f5f9"
+        mw = "min-width:290px;" if col in remark_cols else "white-space:nowrap;"
+        ths.append(
+            f"<th style='background:{hbg};color:#0f172a;font-weight:700;padding:8px 10px;"
+            f"border:1px solid #e2e8f0;text-align:left;position:sticky;top:0;z-index:2;{mw}'>"
+            f"{html.escape(str(col))}</th>"
+        )
+
+    trs = []
+    for idx, row in df.iterrows():
+        rbg = row_bg_fn(row) if row_bg_fn else ("#ffffff" if len(trs) % 2 == 0 else "#f8fafc")
+        tds = []
+        for col in df.columns:
+            val = row[col]
+            if col in fmt_map and pd.notna(val):
+                try:
+                    disp = fmt_map[col].format(val)
+                except Exception:
+                    disp = str(val)
+            else:
+                disp = "" if pd.isna(val) else str(val)
+            extra = cell_style_fn(col, val, row) if cell_style_fn else ""
+            wrap_css = (
+                "white-space:normal;word-wrap:break-word;min-width:290px;max-width:440px;line-height:1.45;"
+                if col in remark_cols
+                else "white-space:nowrap;"
+            )
+            tds.append(
+                f"<td style='padding:7px 10px;border:1px solid #e2e8f0;vertical-align:top;{wrap_css}{extra}'>"
+                f"{html.escape(disp)}</td>"
+            )
+        trs.append(f"<tr style='background:{rbg};'>" + "".join(tds) + "</tr>")
+
+    table_html = (
+        f"<div style='max-height:{max_height_px}px;overflow:auto;border:1px solid #cbd5e1;border-radius:8px;'>"
+        f"<table style='width:100%;border-collapse:collapse;font-size:0.84rem;color:#0f172a;'>"
+        f"<thead><tr>{''.join(ths)}</tr></thead>"
+        f"<tbody>{''.join(trs)}</tbody>"
+        f"</table></div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+
+
+def normalize_git_df(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize optional GIT (Goods In Transit) file into ProductID + GITQty."""
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame(columns=["ProductID", "GITQty"])
+    c_pid = find_col(
+        raw_df,
+        ["ProductID", "ProductId", "productID", "Product ID", "Product Id", "Product_ID", "SKU_ID", "SKU ID", "ItemID", "Item ID", "Item_ID"],
+    )
+    c_git = find_col(
+        raw_df,
+        ["GIT", "GITQty", "GIT Qty", "InTransitQty", "InTransit", "In Transit", "InTransit Qty", "PendingQty", "Pending Qty", "TransferQty", "Qty", "Quantity"],
+    )
+    if not c_pid or not c_git:
+        return pd.DataFrame(columns=["ProductID", "GITQty"])
+    out = pd.DataFrame(index=raw_df.index)
+    out["ProductID"] = clean_pid(get_col_series(raw_df, c_pid))
+    out["GITQty"] = pd.to_numeric(get_col_series(raw_df, c_git), errors="coerce").fillna(0.0).clip(lower=0.0)
+    out = out[out["ProductID"] != ""].groupby("ProductID", as_index=False)["GITQty"].sum()
+    return out
 
 
 def format_rs(val: float) -> str:
@@ -1116,11 +1199,13 @@ with st.expander("📂 Data Files, Store Name, Analysis Date & Cover Rules (Clic
         ageing_file = st.file_uploader("3. Product Ageing Report (CSV/Excel)", type=["csv", "xlsx", "xls"])
 
     st.markdown("##### Last Year (LY) Comparison & Analysis Settings")
-    u4, u5, u6, u7 = st.columns([1.15, 1.15, 1.05, 1.05])
+    u4, u5, u_git, u6, u7 = st.columns([1.05, 1.05, 1.05, 0.95, 0.95])
     with u4:
         ly_stock_file = st.file_uploader("4. LY SOH Report (Optional - CSV/Excel)", type=["csv", "xlsx", "xls"])
     with u5:
         ly_sales_file = st.file_uploader("5. LY Sales Report (Optional - CSV/Excel)", type=["csv", "xlsx", "xls"])
+    with u_git:
+        git_file = st.file_uploader("6. GIT Report (Goods In Transit - Optional)", type=["csv", "xlsx", "xls"])
     with u6:
         analysis_date = st.date_input("📅 Analysis Date", value=datetime.date.today())
         sales_months_divisor = st.number_input("Sales Period (Months)", min_value=1.0, max_value=12.0, value=3.0, step=1.0)
@@ -1128,7 +1213,9 @@ with st.expander("📂 Data Files, Store Name, Analysis Date & Cover Rules (Clic
         apparel_target = st.number_input("Clothes & Shoes Target (Mo)", min_value=0.5, max_value=12.0, value=4.0, step=0.5)
         non_apparel_target = st.number_input("Non-Apparel Target (Mo)", min_value=0.5, max_value=12.0, value=2.5, step=0.5)
 
-using_any_upload = any([stock_file, sales_file, ageing_file, ly_stock_file, ly_sales_file])
+using_any_upload = any([stock_file, sales_file, ageing_file, ly_stock_file, ly_sales_file, git_file])
+raw_git = read_uploaded_file(git_file) if git_file is not None else pd.DataFrame()
+git_df = normalize_git_df(raw_git)
 
 raw_stock = read_uploaded_file(stock_file) if stock_file is not None else pd.DataFrame()
 raw_sales = read_uploaded_file(sales_file) if sales_file is not None else pd.DataFrame()
@@ -1224,6 +1311,7 @@ status_parts = [
     ageing_source,
     f"LY SOH: `{ly_stock_file.name}`" if ly_stock_file else "LY SOH: Not uploaded",
     f"LY Sales: `{ly_sales_file.name}`" if ly_sales_file else "LY Sales: Not uploaded",
+    f"GIT: `{git_file.name}`" if git_file else "GIT: Not uploaded",
 ]
 st.info(" | ".join(status_parts))
 
@@ -1321,6 +1409,16 @@ sls_grp = f_sales.groupby(GROUP_KEYS, as_index=False).agg(
 merged = safe_merge(stk_grp, sls_grp, on=GROUP_KEYS, how="outer")
 merged = safe_merge(merged, age_grp, on=GROUP_KEYS, how="left").fillna(0)
 
+if not git_df.empty and not merged.empty:
+    _git_map = git_df.set_index("ProductID")["GITQty"].to_dict()
+    merged["GITQty"] = merged["ProductID"].map(_git_map).fillna(0.0).astype(float)
+    # Allocate GIT proportionally if same ProductID spans multiple size/gender rows
+    _pid_row_cnt = merged.groupby("ProductID")["ProductID"].transform("count").replace(0, 1)
+    merged["GITQty"] = merged["GITQty"] / _pid_row_cnt
+else:
+    merged["GITQty"] = 0.0
+merged["EffectiveStock"] = merged["SOH"] + merged["GITQty"]
+
 merged["UnitMRP"] = np.where(merged["AvgMRP"] > 0, merged["AvgMRP"], merged["SaleUnitMRP"])
 merged["MonthlyRunRate"] = merged["SalesQty"] / max(sales_months_divisor, 1.0)
 merged["TargetMonths"] = np.where(
@@ -1330,14 +1428,14 @@ merged["TargetQty"] = np.ceil(merged["MonthlyRunRate"] * merged["TargetMonths"])
 
 merged["CoverMonths"] = np.where(
     merged["MonthlyRunRate"] > 0,
-    merged["SOH"] / merged["MonthlyRunRate"],
-    np.where(merged["SOH"] > 0, 999.0, 0.0),
+    merged["EffectiveStock"] / merged["MonthlyRunRate"],
+    np.where(merged["EffectiveStock"] > 0, 999.0, 0.0),
 )
 
-merged["ExcessQty"] = np.maximum(0, merged["SOH"] - merged["TargetQty"])
+merged["ExcessQty"] = np.maximum(0, merged["EffectiveStock"] - merged["TargetQty"])
 merged["ExcessMRP"] = merged["ExcessQty"] * merged["UnitMRP"]
 
-merged["ShortageQty"] = np.maximum(0, merged["TargetQty"] - merged["SOH"])
+merged["ShortageQty"] = np.maximum(0, merged["TargetQty"] - merged["EffectiveStock"])
 merged["ShortageMRP"] = merged["ShortageQty"] * merged["UnitMRP"]
 
 
@@ -1417,7 +1515,7 @@ st.divider()
 # ---------------------------------------------------------
 # TABS (10 CLEAN TABS)
 # ---------------------------------------------------------
-tab_ov, tab_yoy_stk, tab_yoy_sls, tab_deg, tab_bga, tab_cat, tab_age, tab_staff, tab_act, tab_exp = st.tabs(
+tab_ov, tab_yoy_stk, tab_yoy_sls, tab_deg, tab_bga, tab_cat, tab_age, tab_staff, tab_pwr, tab_act, tab_exp = st.tabs(
     [
         "Overview",
         "TY vs LY Stock",
@@ -1427,6 +1525,7 @@ tab_ov, tab_yoy_stk, tab_yoy_sls, tab_deg, tab_bga, tab_cat, tab_age, tab_staff,
         "Category & Sub-Category",
         "Ageing (30/90/180/270/365+)",
         "Salesman Performance",
+        "Product Wise Report",
         "Actions (Reorder & Liquidation)",
         "Export & Email Report",
     ]
@@ -1708,22 +1807,34 @@ with tab_deg:
     disp_deg_sub = deg_sub_df[deg_sub_df["GAP"] < 0] if (deg_filter.startswith("Degrowth") and not deg_sub_df.empty) else deg_sub_df
     disp_deg_ptype = deg_ptype_df[deg_ptype_df["GAP"] < 0] if (deg_filter.startswith("Degrowth") and not deg_ptype_df.empty) else deg_ptype_df
 
+    _deg_fmt = {
+        f"{ty_yr_lbl} NET": "{:,.0f}",
+        f"{ty_yr_lbl} Qty": "{:,.0f}",
+        f"{ly_yr_lbl} NET": "{:,.0f}",
+        f"{ly_yr_lbl} Qty": "{:,.0f}",
+        "NET %": "{:+.0f}%",
+        "QTY %": "{:+.0f}%",
+        "GAP": "{:+,.0f}",
+        "Qty Gap": "{:+,.0f}",
+    }
+    def _deg_hdr_bg(c):
+        if c in ("NET %", "QTY %", "GAP", "Qty Gap"):
+            return "#fce4ec"
+        if c in ("DE GROWTH REASON", "Plan of Action"):
+            return "#fff3e0"
+        return "#e3f2fd"
+    def _deg_cell_css(c, v, r):
+        if c == "GAP" and pd.notna(v) and float(v) < 0:
+            return "color:#b91c1c;font-weight:700;"
+        return ""
+
     st.markdown("**1. Category-Level Degrowth Analysis & Plan of Action**")
-    st.dataframe(
-        disp_deg_cat.style.format(
-            {
-                f"{ty_yr_lbl} NET": "{:,.0f}",
-                f"{ty_yr_lbl} Qty": "{:,.0f}",
-                f"{ly_yr_lbl} NET": "{:,.0f}",
-                f"{ly_yr_lbl} Qty": "{:,.0f}",
-                "NET %": "{:+.0f}%",
-                "QTY %": "{:+.0f}%",
-                "GAP": "{:+,.0f}",
-                "Qty Gap": "{:+,.0f}",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
+    render_wrapped_table(
+        disp_deg_cat,
+        fmt_map=_deg_fmt,
+        header_bg_fn=_deg_hdr_bg,
+        cell_style_fn=_deg_cell_css,
+        remark_cols={"DE GROWTH REASON", "Plan of Action"},
     )
 
     st.markdown("**2. Sub-Category-Level Degrowth Analysis (Category & Sub-Category Multi-Select)**")
@@ -1746,40 +1857,22 @@ with tab_deg:
     if deg_sub_sel:
         sub_pool_deg = sub_pool_deg[sub_pool_deg["SubCategory Name"].isin(deg_sub_sel)]
 
-    st.dataframe(
-        sub_pool_deg.style.format(
-            {
-                f"{ty_yr_lbl} NET": "{:,.0f}",
-                f"{ty_yr_lbl} Qty": "{:,.0f}",
-                f"{ly_yr_lbl} NET": "{:,.0f}",
-                f"{ly_yr_lbl} Qty": "{:,.0f}",
-                "NET %": "{:+.0f}%",
-                "QTY %": "{:+.0f}%",
-                "GAP": "{:+,.0f}",
-                "Qty Gap": "{:+,.0f}",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
+    render_wrapped_table(
+        sub_pool_deg,
+        fmt_map=_deg_fmt,
+        header_bg_fn=_deg_hdr_bg,
+        cell_style_fn=_deg_cell_css,
+        remark_cols={"DE GROWTH REASON"},
     )
 
     if not disp_deg_ptype.empty:
         st.markdown("**3. Product Type-Level Degrowth Analysis & Plan of Action**")
-        st.dataframe(
-            disp_deg_ptype.style.format(
-                {
-                    f"{ty_yr_lbl} NET": "{:,.0f}",
-                    f"{ty_yr_lbl} Qty": "{:,.0f}",
-                    f"{ly_yr_lbl} NET": "{:,.0f}",
-                    f"{ly_yr_lbl} Qty": "{:,.0f}",
-                    "NET %": "{:+.0f}%",
-                    "QTY %": "{:+.0f}%",
-                    "GAP": "{:+,.0f}",
-                    "Qty Gap": "{:+,.0f}",
-                }
-            ),
-            use_container_width=True,
-            hide_index=True,
+        render_wrapped_table(
+            disp_deg_ptype,
+            fmt_map=_deg_fmt,
+            header_bg_fn=_deg_hdr_bg,
+            cell_style_fn=_deg_cell_css,
+            remark_cols={"DE GROWTH REASON", "Plan of Action"},
         )
 
 # ================= TAB 5: BRAND, GENDER & AFS SIZE =================
@@ -2254,12 +2347,12 @@ with tab_age:
 
 # ================= TAB 9: SALESMAN PERFORMANCE =================
 with tab_staff:
-    st.subheader("🧑‍💼 Salesman Performance & Unified Category Contribution")
+    st.subheader("🧑‍💼 Salesman Performance & Contribution")
 
     staff_sales_df = f_sales.copy()
     has_valid_dates = staff_sales_df["BillDate"].notna().any()
 
-    sc1, sc2, sc3, sc4 = st.columns([1.1, 1.1, 1.1, 1.3])
+    sc1, sc2, sc3, sc4 = st.columns([1.1, 1.1, 1.0, 1.35])
     with sc1:
         staff_list = sorted({str(x) for x in staff_sales_df["Salesman"].unique() if pd.notna(x)})
         selected_staff_ms = st.multiselect("🔍 Salesman (Multi-Select)", options=staff_list, default=[], key="staff_ms")
@@ -2267,10 +2360,11 @@ with tab_staff:
         staff_cat_opts = sorted({str(x) for x in staff_sales_df["Category"].unique() if pd.notna(x)})
         selected_staff_cats = st.multiselect("🏷️ Category (Multi-Select)", options=staff_cat_opts, default=[], key="staff_cat_ms")
     with sc3:
-        time_freq = st.radio("📅 Trend View", options=["Daily", "Weekly", "Monthly", "Quarterly"], horizontal=True)
+        time_freq = st.radio("📅 Trend View", options=["Weekly", "Monthly", "Quarterly"], horizontal=True, key="staff_freq_rad")
     with sc4:
         selected_days = int(sales_months_divisor * 30)
         pro_rata_months = float(sales_months_divisor)
+        d_start, d_end = None, None
         if has_valid_dates:
             min_d = staff_sales_df["BillDate"].min().date()
             max_d = staff_sales_df["BillDate"].max().date()
@@ -2294,15 +2388,6 @@ with tab_staff:
                 pro_rata_months += max(0, (m_end - m_start).days + 1) / dim
                 cur = datetime.date(cur.year + (1 if cur.month == 12 else 0), 1 if cur.month == 12 else cur.month + 1, 1)
 
-    # Store-wide totals in the selected date range (across ALL categories & ALL staff — zero bills missed)
-    all_store_bills_total = (
-        staff_sales_df["BillNo"][staff_sales_df["BillNo"] != ""].nunique()
-        if (staff_sales_df["BillNo"] != "").any()
-        else len(staff_sales_df)
-    )
-    all_store_qty_total = staff_sales_df["SalesQty"].sum()
-    all_store_mrp_total = staff_sales_df["SalesMRP"].sum()
-
     if selected_staff_cats:
         staff_sales_df = staff_sales_df[staff_sales_df["Category"].isin(selected_staff_cats)]
     if selected_staff_ms:
@@ -2311,23 +2396,55 @@ with tab_staff:
     active_staff_in_period = [s for s in staff_sales_df["Salesman"].unique() if str(s).strip().lower() not in ("unassigned", "nan", "")]
     auto_staff_cnt = max(1, len(active_staff_in_period) if active_staff_in_period else staff_sales_df["Salesman"].nunique())
 
-    tg1, tg2, tg3 = st.columns([1.2, 1.0, 1.0])
+    # Target Input: Month-Wise Target (auto pro-rata by selected dates!) OR Total Period Target
+    tg1, tg2 = st.columns([1.45, 0.85])
     with tg1:
         target_input_mode = st.radio(
             "🎯 Target Input Type",
-            options=["Monthly Store Target (Auto Day-Wise)", "Total Period Store Target"],
+            options=["Month-Wise Store Target (Auto Pro-Rata by Date)", "Total Period Store Target"],
             horizontal=True,
+            key="tgt_mode_rad",
         )
     with tg2:
-        store_target_input = st.number_input("Enter Store Target (Rs.)", min_value=0.0, value=1500000.0, step=50000.0)
-    with tg3:
         staff_count_for_target = st.number_input("Total Staff Count (Equal Split)", min_value=1, max_value=100, value=int(auto_staff_cnt), step=1)
 
-    store_period_target = store_target_input * pro_rata_months if target_input_mode.startswith("Monthly") else store_target_input
+    store_period_target = 0.0
+    if target_input_mode.startswith("Month-Wise"):
+        if has_valid_dates:
+            _avail_months = sorted(f_sales["BillDate"].dropna().dt.strftime("%Y-%m").unique().tolist())
+        else:
+            _avail_months = [analysis_date.strftime("%Y-%m")]
+        _init_tgt_df = pd.DataFrame({"Month": _avail_months, "Monthly_Target_Rs": [1500000.0] * len(_avail_months)})
+        st.caption("Har month ka apna Store Target dal dein — weekly ya custom date select karne par us month ke exact days ke hisab se target auto calculate ho jayega:")
+        edited_tgts = st.data_editor(
+            _init_tgt_df,
+            column_config={
+                "Month": st.column_config.TextColumn("Month (YYYY-MM)", disabled=True),
+                "Monthly_Target_Rs": st.column_config.NumberColumn("Store Target (Rs.)", min_value=0.0, step=50000.0, format="Rs. %.0f"),
+            },
+            hide_index=True,
+            use_container_width=True,
+            key="month_wise_tgt_editor",
+        )
+        _tgt_map = {str(r["Month"]): float(r["Monthly_Target_Rs"] or 0.0) for _, r in edited_tgts.iterrows()}
+        if d_start and d_end:
+            cur = datetime.date(d_start.year, d_start.month, 1)
+            end_m = datetime.date(d_end.year, d_end.month, 1)
+            while cur <= end_m:
+                dim = calendar.monthrange(cur.year, cur.month)[1]
+                m_start = max(d_start, cur)
+                m_end = min(d_end, datetime.date(cur.year, cur.month, dim))
+                days_in_m = max(0, (m_end - m_start).days + 1)
+                m_key = cur.strftime("%Y-%m")
+                store_period_target += _tgt_map.get(m_key, 0.0) * (days_in_m / dim)
+                cur = datetime.date(cur.year + (1 if cur.month == 12 else 0), 1 if cur.month == 12 else cur.month + 1, 1)
+        else:
+            store_period_target = sum(_tgt_map.values())
+    else:
+        store_period_target = st.number_input("Enter Total Period Store Target (Rs.)", min_value=0.0, value=1500000.0, step=50000.0)
+
     per_staff_target = store_period_target / max(int(staff_count_for_target), 1)
-    store_period_net = staff_sales_df["NetSales"].sum()
-    store_period_qty = staff_sales_df["SalesQty"].sum()
-    store_period_bills = staff_sales_df["BillNo"][staff_sales_df["BillNo"] != ""].nunique() if (staff_sales_df["BillNo"] != "").any() else len(staff_sales_df)
+    store_period_net = float(staff_sales_df["NetSales"].sum()) if not staff_sales_df.empty else 0.0
     store_ach_pct = (store_period_net / store_period_target * 100) if store_period_target > 0 else 0.0
 
     st.info(
@@ -2359,66 +2476,162 @@ with tab_staff:
         for _nc in ("Gross_MRP_Rs", "Net_Sales_Rs", "Discount_Rs", "Sales_Qty", "Unique_Bills"):
             staff_leaderboard[_nc] = pd.to_numeric(staff_leaderboard[_nc], errors="coerce").fillna(0.0).astype(float)
         staff_leaderboard.insert(0, "Rank", range(1, len(staff_leaderboard) + 1))
-    staff_leaderboard["Discount_%"] = np.where(
-        staff_leaderboard["Gross_MRP_Rs"] > 0, staff_leaderboard["Discount_Rs"] / staff_leaderboard["Gross_MRP_Rs"] * 100, 0.0
-    )
-    staff_leaderboard["Target_Rs"] = per_staff_target
-    staff_leaderboard["Ach_%"] = np.where(
-        per_staff_target > 0, staff_leaderboard["Net_Sales_Rs"] / per_staff_target * 100, 0.0
-    )
-    staff_leaderboard["Store_Share_%"] = np.where(
-        store_period_net > 0, staff_leaderboard["Net_Sales_Rs"] / store_period_net * 100, 0.0
-    )
+
+    # Manual Unique_Bills override so manager can fix any mismatched bill counts
+    if not staff_leaderboard.empty:
+        with st.expander("✏️ Manually Modify Total Unique Bills (Optional — Auto UPT & AVPT Update)", expanded=False):
+            _bill_init = staff_leaderboard[["Salesman", "Unique_Bills"]].rename(columns={"Unique_Bills": "Manual_Total_Bills"})
+            _bill_edit = st.data_editor(
+                _bill_init,
+                column_config={
+                    "Salesman": st.column_config.TextColumn("Salesman", disabled=True),
+                    "Manual_Total_Bills": st.column_config.NumberColumn("Total Unique Bills", min_value=0, step=1, format="%d"),
+                },
+                hide_index=True,
+                use_container_width=True,
+                key="manual_bills_editor",
+            )
+            _bmap = {str(r["Salesman"]): float(r["Manual_Total_Bills"] or 0.0) for _, r in _bill_edit.iterrows()}
+            staff_leaderboard["Unique_Bills"] = staff_leaderboard["Salesman"].map(_bmap).fillna(staff_leaderboard["Unique_Bills"]).astype(float)
+
+    _gmrp = staff_leaderboard["Gross_MRP_Rs"].to_numpy(dtype=float)
+    _disc = staff_leaderboard["Discount_Rs"].to_numpy(dtype=float)
     _ub = staff_leaderboard["Unique_Bills"].to_numpy(dtype=float)
     _sq = staff_leaderboard["Sales_Qty"].to_numpy(dtype=float)
     _ns = staff_leaderboard["Net_Sales_Rs"].to_numpy(dtype=float)
+
+    staff_leaderboard["Discount_%"] = np.where(_gmrp > 0, _disc / np.where(_gmrp > 0, _gmrp, 1.0) * 100, 0.0)
+    staff_leaderboard["Target_Rs"] = per_staff_target
+    staff_leaderboard["Ach_%"] = np.where(per_staff_target > 0, _ns / (per_staff_target if per_staff_target > 0 else 1.0) * 100, 0.0)
+    staff_leaderboard["Store_Share_%"] = np.where(store_period_net > 0, _ns / (store_period_net if store_period_net > 0 else 1.0) * 100, 0.0)
     staff_leaderboard["UPT"] = np.where(_ub > 0, _sq / np.where(_ub > 0, _ub, 1.0), 0.0)
     staff_leaderboard["AVPT_Rs"] = np.where(_ub > 0, _ns / np.where(_ub > 0, _ub, 1.0), 0.0)
     staff_leaderboard["ASP_Rs"] = np.where(_sq > 0, _ns / np.where(_sq > 0, _sq, 1.0), 0.0)
 
-    st.markdown("**1. Salesman Overall Ranking, Target Ach %, Discount % & Retail KPIs (UPT, AVPT, ASP)**")
-    st.dataframe(
-        staff_leaderboard.style.format(
-            {
-                "Gross_MRP_Rs": "Rs. {:,.0f}",
-                "Net_Sales_Rs": "Rs. {:,.0f}",
-                "Discount_Rs": "Rs. {:,.0f}",
-                "Discount_%": "{:.1f}%",
-                "Target_Rs": "Rs. {:,.0f}",
-                "Ach_%": "{:.1f}%",
-                "Sales_Qty": "{:,.0f}",
-                "Unique_Bills": "{:,}",
-                "Store_Share_%": "{:.1f}%",
-                "UPT": "{:.2f}",
-                "AVPT_Rs": "Rs. {:,.0f}",
-                "ASP_Rs": "Rs. {:,.0f}",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
+    # Auto-generated Deep Remark & Action Plan (sales + KPIs + TY SOH stock check in simple language)
+    _avg_upt = float(staff_leaderboard["UPT"].mean()) if not staff_leaderboard.empty else 0.0
+    _avg_avpt = float(staff_leaderboard["AVPT_Rs"].mean()) if not staff_leaderboard.empty else 0.0
+    _avg_disc = float(staff_leaderboard["Discount_%"].mean()) if not staff_leaderboard.empty else 0.0
+
+    _stk_short_cats = []
+    _stk_exc_cats = []
+    if not merged.empty:
+        _cs_short = merged.groupby("Category")["ShortageQty"].sum().sort_values(ascending=False)
+        _stk_short_cats = [k for k, v in _cs_short.head(2).items() if v > 0]
+        _cs_exc = merged.groupby("Category")["ExcessQty"].sum().sort_values(ascending=False)
+        _stk_exc_cats = [k for k, v in _cs_exc.head(2).items() if v > 0]
+
+    _staff_remarks = []
+    for _, sr in staff_leaderboard.iterrows():
+        s_name = sr["Salesman"]
+        ach = float(sr["Ach_%"])
+        gap = float(sr["Net_Sales_Rs"]) - float(sr["Target_Rs"])
+        upt = float(sr["UPT"])
+        avpt = float(sr["AVPT_Rs"])
+        disc_p = float(sr["Discount_%"])
+
+        s_df = staff_sales_df[staff_sales_df["Salesman"] == s_name]
+        top_cat_str = ""
+        low_cat_str = ""
+        if not s_df.empty:
+            c_g = s_df.groupby("Category")["NetSales"].sum().sort_values(ascending=False)
+            if not c_g.empty:
+                top_cat_str = f"{c_g.index[0]} ({format_rs(c_g.iloc[0])})"
+            if len(c_g) > 1:
+                low_cat_str = str(c_g.index[-1])
+
+        notes = []
+        if ach >= 100:
+            notes.append(f"Target Achieved ({ach:.1f}%, +{format_rs(gap)}).")
+        else:
+            notes.append(f"Target Short ({ach:.1f}%, gap {format_rs(gap)}).")
+
+        if top_cat_str:
+            notes.append(f"Strongest: {top_cat_str}.")
+        if low_cat_str:
+            notes.append(f"Focus category: {low_cat_str}.")
+
+        if upt < _avg_upt and _avg_upt > 0:
+            notes.append(f"UPT kam hai ({upt:.2f} vs team avg {_avg_upt:.2f}) — billing par add-on/combo pitch karein.")
+        if avpt < _avg_avpt and _avg_avpt > 0:
+            notes.append(f"AVPT kam hai (Rs.{avpt:,.0f} vs avg Rs.{_avg_avpt:,.0f}) — higher MRP options dikhayein.")
+        if disc_p > _avg_disc + 2.0:
+            notes.append(f"Discount zyada hai ({disc_p:.1f}% vs avg {_avg_disc:.1f}%) — full-price fresh stock push karein.")
+
+        if ach < 100 and _stk_short_cats:
+            notes.append(f"TY SOH check: {', '.join(_stk_short_cats)} me shortage hai — replenishment track karein.")
+        elif _stk_exc_cats:
+            notes.append(f"Stock push: {', '.join(_stk_exc_cats)} me excess SOH hai, yahan focus karein.")
+
+        _staff_remarks.append(" ".join(notes))
+
+    staff_leaderboard["Remark & Action Plan"] = _staff_remarks
+
+    st.markdown("**1. Salesman Performance**")
+    def _sp_row_bg(row):
+        return "#fee2e2" if float(row.get("Ach_%", 0)) < 100 and float(row.get("Target_Rs", 0)) > 0 else "#f0fdf4"
+
+    def _sp_cell_css(col, val, row):
+        if col == "Ach_%" and pd.notna(val) and float(val) < 100 and float(row.get("Target_Rs", 0)) > 0:
+            return "color:#b91c1c;font-weight:700;"
+        if col == "Net_Sales_Rs" and pd.notna(val) and float(val) < 0:
+            return "color:#b91c1c;font-weight:700;"
+        return ""
+
+    render_wrapped_table(
+        staff_leaderboard,
+        fmt_map={
+            "Gross_MRP_Rs": "Rs. {:,.0f}",
+            "Net_Sales_Rs": "Rs. {:,.0f}",
+            "Discount_Rs": "Rs. {:,.0f}",
+            "Discount_%": "{:.1f}%",
+            "Target_Rs": "Rs. {:,.0f}",
+            "Ach_%": "{:.1f}%",
+            "Sales_Qty": "{:,.0f}",
+            "Unique_Bills": "{:,.0f}",
+            "Store_Share_%": "{:.1f}%",
+            "UPT": "{:.2f}",
+            "AVPT_Rs": "Rs. {:,.0f}",
+            "ASP_Rs": "Rs. {:,.0f}",
+        },
+        row_bg_fn=_sp_row_bg,
+        cell_style_fn=_sp_cell_css,
+        header_bg_fn=lambda c: "#fff3e0" if c == "Remark & Action Plan" else "#e0f2fe",
+        remark_cols={"Remark & Action Plan"},
     )
 
-    # 2. Unified Salesman x Category Contribution (NO UPT/ASP/AVPT here — pure Category Sales & Contribution % + Date Filter)
-    st.markdown("**2. Unified Salesman × Category Contribution (Pure Category Sale & Contribution % — All in One Sheet)**")
-    staff_cat_raw = staff_sales_df.groupby(["Salesman", "Category"], as_index=False).agg(Net_Sales=("NetSales", "sum"))
-    piv_net = staff_cat_raw.pivot(index="Salesman", columns="Category", values="Net_Sales").fillna(0)
-    staff_totals = piv_net.sum(axis=1)
-    piv_pct = piv_net.div(staff_totals.replace(0, np.nan), axis=0).fillna(0) * 100
-
-    unified_staff_df = staff_leaderboard[["Rank", "Salesman", "Net_Sales_Rs", "Store_Share_%"]].copy()
-    for cat_col in piv_net.columns:
-        unified_staff_df[f"{cat_col}_Sale_Rs"] = unified_staff_df["Salesman"].map(piv_net[cat_col]).fillna(0)
-        unified_staff_df[f"{cat_col}_Contrib_%"] = unified_staff_df["Salesman"].map(piv_pct[cat_col]).fillna(0)
-
-    fmt_unified = {"Net_Sales_Rs": "Rs. {:,.0f}", "Store_Share_%": "{:.1f}%"}
-    for cat_col in piv_net.columns:
-        fmt_unified[f"{cat_col}_Sale_Rs"] = "Rs. {:,.0f}"
-        fmt_unified[f"{cat_col}_Contrib_%"] = "{:.1f}%"
-    st.dataframe(unified_staff_df.style.format(fmt_unified), use_container_width=True, hide_index=True)
-
-    # 3. Staff-Wise Bill Slab & WOW Bill Report (Exact Requested Column Order)
+    # 2. Salesman x Category Contribution (NO Rank, light colors, highlight below-target staff)
     st.divider()
-    st.markdown("**3. Staff-Wise Bill Slab & WOW Bill Report**")
+    st.markdown("**2. Salesman × Category Contribution**")
+    if not staff_sales_df.empty:
+        staff_cat_raw = staff_sales_df.groupby(["Salesman", "Category"], as_index=False).agg(Net_Sales=("NetSales", "sum"))
+        piv_net = staff_cat_raw.pivot(index="Salesman", columns="Category", values="Net_Sales").fillna(0)
+        staff_totals = piv_net.sum(axis=1)
+        piv_pct = piv_net.div(staff_totals.replace(0, np.nan), axis=0).fillna(0) * 100
+        unified_staff_df = staff_leaderboard[["Salesman", "Net_Sales_Rs", "Store_Share_%", "Ach_%"]].copy()
+        for cat_col in piv_net.columns:
+            unified_staff_df[f"{cat_col}_Sale_Rs"] = unified_staff_df["Salesman"].map(piv_net[cat_col]).fillna(0)
+            unified_staff_df[f"{cat_col}_Contrib_%"] = unified_staff_df["Salesman"].map(piv_pct[cat_col]).fillna(0)
+        _ach_lookup = staff_leaderboard.set_index("Salesman")["Ach_%"].to_dict()
+        unified_disp = unified_staff_df.drop(columns=["Ach_%"])
+        fmt_unified = {"Net_Sales_Rs": "Rs. {:,.0f}", "Store_Share_%": "{:.1f}%"}
+        for cat_col in piv_net.columns:
+            fmt_unified[f"{cat_col}_Sale_Rs"] = "Rs. {:,.0f}"
+            fmt_unified[f"{cat_col}_Contrib_%"] = "{:.1f}%"
+
+        render_wrapped_table(
+            unified_disp,
+            fmt_map=fmt_unified,
+            row_bg_fn=lambda r: "#fee2e2" if (_ach_lookup.get(r["Salesman"], 100) < 100 and per_staff_target > 0) else "#f0fdf4",
+            header_bg_fn=lambda c: "#eff6ff" if c.endswith("_Sale_Rs") else ("#fef9c3" if c.endswith("_Contrib_%") else "#e2e8f0"),
+        )
+    else:
+        unified_staff_df = pd.DataFrame(columns=["Salesman", "Net_Sales_Rs", "Store_Share_%"])
+        st.info("No data available.")
+
+    # 3. Staff Bill Wise report (Strictly Non-Overlapping Slabs — ZERO Double Counting)
+    st.divider()
+    st.markdown("**3. Staff Bill Wise report**")
 
     bill_summary_cols = [
         "Salesman",
@@ -2427,14 +2640,14 @@ with tab_staff:
         "3 Qty Bills",
         "4+ Qty Bills",
         "Below 500 Rs.",
-        "Below 1000 Rs.",
-        "Below 2000 Rs.",
-        "8000 Rs.+",
+        "501 to 1000 Rs.",
+        "1001 to 2000 Rs.",
+        "2001 to 8000 Rs.",
+        "8001 to 10000 Rs.",
         "10000 Rs.+ (WOW)",
         "Total Bills",
     ]
     bill_detail_cols = ["BillNo", "BillDate", "Salesman", "Bill_Qty", "Bill_MRP_Rs", "Bill_Net_Sales_Rs", "Categories"]
-
     pos_bill_df = pd.DataFrame(columns=bill_detail_cols)
     wow_summary_df = pd.DataFrame(columns=bill_summary_cols)
 
@@ -2458,7 +2671,6 @@ with tab_staff:
             _agg_bills["Bill_MRP_Rs"] = pd.to_numeric(_agg_bills["Bill_MRP_Rs"], errors="coerce").fillna(0.0).astype(float)
             _agg_bills["Bill_Net_Sales_Rs"] = pd.to_numeric(_agg_bills["Bill_Net_Sales_Rs"], errors="coerce").fillna(0.0).astype(float)
 
-            # Strictly positive value AND positive qty bills only (non-merchandise already excluded)
             pos_bill_df = _agg_bills[(_agg_bills["Bill_Net_Sales_Rs"] > 0) & (_agg_bills["Bill_Qty"] > 0)].copy()
 
             if not pos_bill_df.empty:
@@ -2466,11 +2678,12 @@ with tab_staff:
                 pos_bill_df["q2"] = pos_bill_df["Bill_Qty"] == 2
                 pos_bill_df["q3"] = pos_bill_df["Bill_Qty"] == 3
                 pos_bill_df["q4p"] = pos_bill_df["Bill_Qty"] >= 4
-                pos_bill_df["lt_500"] = pos_bill_df["Bill_Net_Sales_Rs"] < 500
-                pos_bill_df["lt_1000"] = pos_bill_df["Bill_Net_Sales_Rs"] < 1000
-                pos_bill_df["lt_2000"] = pos_bill_df["Bill_Net_Sales_Rs"] < 2000
-                pos_bill_df["gt_8000"] = pos_bill_df["Bill_Net_Sales_Rs"] > 8000
-                pos_bill_df["gt_10000"] = pos_bill_df["Bill_Net_Sales_Rs"] > 10000
+                pos_bill_df["v_0_500"] = pos_bill_df["Bill_Net_Sales_Rs"] <= 500
+                pos_bill_df["v_501_1000"] = (pos_bill_df["Bill_Net_Sales_Rs"] > 500) & (pos_bill_df["Bill_Net_Sales_Rs"] <= 1000)
+                pos_bill_df["v_1001_2000"] = (pos_bill_df["Bill_Net_Sales_Rs"] > 1000) & (pos_bill_df["Bill_Net_Sales_Rs"] <= 2000)
+                pos_bill_df["v_2001_8000"] = (pos_bill_df["Bill_Net_Sales_Rs"] > 2000) & (pos_bill_df["Bill_Net_Sales_Rs"] <= 8000)
+                pos_bill_df["v_8001_10000"] = (pos_bill_df["Bill_Net_Sales_Rs"] > 8000) & (pos_bill_df["Bill_Net_Sales_Rs"] <= 10000)
+                pos_bill_df["v_10000p"] = pos_bill_df["Bill_Net_Sales_Rs"] > 10000
 
                 _w_grp = pos_bill_df.groupby("Salesman", as_index=False).agg(
                     **{
@@ -2478,25 +2691,21 @@ with tab_staff:
                         "2 Qty Bills": ("q2", "sum"),
                         "3 Qty Bills": ("q3", "sum"),
                         "4+ Qty Bills": ("q4p", "sum"),
-                        "Below 500 Rs.": ("lt_500", "sum"),
-                        "Below 1000 Rs.": ("lt_1000", "sum"),
-                        "Below 2000 Rs.": ("lt_2000", "sum"),
-                        "8000 Rs.+": ("gt_8000", "sum"),
-                        "10000 Rs.+ (WOW)": ("gt_10000", "sum"),
+                        "Below 500 Rs.": ("v_0_500", "sum"),
+                        "501 to 1000 Rs.": ("v_501_1000", "sum"),
+                        "1001 to 2000 Rs.": ("v_1001_2000", "sum"),
+                        "2001 to 8000 Rs.": ("v_2001_8000", "sum"),
+                        "8001 to 10000 Rs.": ("v_8001_10000", "sum"),
+                        "10000 Rs.+ (WOW)": ("v_10000p", "sum"),
                         "Total Bills": ("BillNo", "count"),
                     }
                 )
                 for _c in bill_summary_cols[1:]:
                     _w_grp[_c] = pd.to_numeric(_w_grp[_c], errors="coerce").fillna(0.0).astype(float)
 
-                _w_grp = _w_grp[bill_summary_cols].sort_values(["10000 Rs.+ (WOW)", "8000 Rs.+", "Total Bills"], ascending=False)
+                _w_grp = _w_grp[bill_summary_cols].sort_values(["10000 Rs.+ (WOW)", "8001 to 10000 Rs.", "Total Bills"], ascending=False)
                 _tot_row = pd.DataFrame(
-                    [
-                        {
-                            "Salesman": "TOTAL (All Staff)",
-                            **{c: float(_w_grp[c].sum()) for c in bill_summary_cols[1:]},
-                        }
-                    ]
+                    [{"Salesman": "TOTAL (All Staff)", **{c: float(_w_grp[c].sum()) for c in bill_summary_cols[1:]}}]
                 )
                 wow_summary_df = pd.concat([_w_grp, _tot_row], ignore_index=True)
 
@@ -2504,6 +2713,145 @@ with tab_staff:
         wow_summary_df.style.format({c: "{:,.0f}" for c in bill_summary_cols[1:]}),
         use_container_width=True,
         hide_index=True,
+    )
+
+# ================= NEW TAB: PRODUCT WISE REPORT (FULL VIEW + GIT + HIGHLIGHT) =================
+with tab_pwr:
+    st.subheader("📋 Product Wise Report")
+
+    pw1, pw2, pw3, pw4, pw5 = st.columns([1.05, 1.05, 1.05, 0.95, 1.1])
+    with pw1:
+        pw_cats = st.multiselect("Category (Multi-Select)", sorted(merged["Category"].unique()) if not merged.empty else [], default=[], key="pwr_cat_ms")
+    pw_sub_opts = sorted(merged[merged["Category"].isin(pw_cats)]["SubCategory"].unique()) if (pw_cats and not merged.empty) else (sorted(merged["SubCategory"].unique()) if not merged.empty else [])
+    with pw2:
+        pw_subs = st.multiselect("Sub-Category (Multi-Select)", pw_sub_opts, default=[], key="pwr_sub_ms")
+    with pw3:
+        pw_recs = st.multiselect(
+            "Action Status",
+            options=["Replenish", "IBT (Transfer Out)", "Covered / Healthy", "No Sales - Clear/IBT"],
+            default=[],
+            key="pwr_rec_ms",
+        )
+    with pw4:
+        pw_period = st.selectbox("Report View", ["Monthly", "Weekly", "Quarterly"], key="pwr_period_sel")
+    with pw5:
+        pw_search = st.text_input("Search ProductID / Name", value="", key="pwr_search")
+
+    pwr_base = merged.copy()
+    if not pwr_base.empty:
+        _mult = 0.25 if pw_period == "Weekly" else (3.0 if pw_period == "Quarterly" else 1.0)
+        pwr_base["Period_Avg_Qty"] = pwr_base["MonthlyRunRate"] * _mult
+
+        def _pwr_rec(row):
+            if row["ShortageQty"] > 0:
+                return "Replenish"
+            if row["SalesQty"] == 0 and row["EffectiveStock"] > 0:
+                return "No Sales - Clear/IBT"
+            if row["ExcessQty"] > 0:
+                return "IBT (Transfer Out)"
+            return "Covered / Healthy"
+
+        def _pwr_remark(row):
+            rec = row["Recommendation"]
+            git_note = f" (GIT: {int(row['GITQty'])} Qty included)" if row["GITQty"] > 0 else ""
+            if rec == "Replenish":
+                return f"SOH {int(row['SOH'])} Qty{git_note} is below target {int(row['TargetQty'])} Qty; replenish {int(row['ShortageQty'])} Qty."
+            if rec == "No Sales - Clear/IBT":
+                return f"0 sales in period with {int(row['EffectiveStock'])} Qty in stock{git_note}; plan clearance or IBT."
+            if rec == "IBT (Transfer Out)":
+                return f"Excess of {int(row['ExcessQty'])} Qty over target ({row['CoverMonths']:.1f} mo cover){git_note}; transfer out via IBT."
+            return f"Healthy stock cover ({row['CoverMonths']:.1f} mo vs target {row['TargetMonths']:.1f} mo){git_note}."
+
+        pwr_base["Recommendation"] = pwr_base.apply(_pwr_rec, axis=1)
+        pwr_base["Remark"] = pwr_base.apply(_pwr_remark, axis=1)
+
+        if pw_cats:
+            pwr_base = pwr_base[pwr_base["Category"].isin(pw_cats)]
+        if pw_subs:
+            pwr_base = pwr_base[pwr_base["SubCategory"].isin(pw_subs)]
+        if pw_recs:
+            pwr_base = pwr_base[pwr_base["Recommendation"].isin(pw_recs)]
+        if pw_search.strip():
+            _q = pw_search.strip().lower()
+            pwr_base = pwr_base[
+                pwr_base["ProductID"].astype(str).str.lower().str.contains(_q, na=False)
+                | pwr_base["Product"].astype(str).str.lower().str.contains(_q, na=False)
+            ]
+
+        pwr_df = (
+            pwr_base[
+                [
+                    "ProductID",
+                    "Product",
+                    "Category",
+                    "SubCategory",
+                    "Brand",
+                    "AgeGroup",
+                    "Gender",
+                    "UnitMRP",
+                    "SOH",
+                    "GITQty",
+                    "EffectiveStock",
+                    "SalesQty",
+                    "NetSales",
+                    "Period_Avg_Qty",
+                    "CoverMonths",
+                    "TargetQty",
+                    "ShortageQty",
+                    "ExcessQty",
+                    "Old180Qty",
+                    "Recommendation",
+                    "Remark",
+                ]
+            ]
+            .rename(
+                columns={
+                    "AgeGroup": "AFS_Size",
+                    "SOH": "SOH_Qty",
+                    "GITQty": "GIT_Qty",
+                    "EffectiveStock": "Effective_Stock",
+                    "SalesQty": "Sales_Qty",
+                    "NetSales": "Net_Sales",
+                    "Period_Avg_Qty": f"{pw_period}_Avg_Qty",
+                    "CoverMonths": "Cover_Mo",
+                    "TargetQty": "Target_Qty",
+                    "ShortageQty": "Shortage_Qty",
+                    "ExcessQty": "Excess_Qty",
+                    "Old180Qty": "Old180_Qty",
+                }
+            )
+            .sort_values(["Shortage_Qty", "Excess_Qty", "Net_Sales"], ascending=[False, False, False])
+        )
+    else:
+        pwr_df = pd.DataFrame()
+
+    st.caption(f"Showing {len(pwr_df):,} ProductIDs | Light Red = Replenish | Light Orange = IBT / Excess | Light Green = Healthy")
+    render_wrapped_table(
+        pwr_df.head(500),
+        fmt_map={
+            "UnitMRP": "Rs. {:,.0f}",
+            "SOH_Qty": "{:,.0f}",
+            "GIT_Qty": "{:,.0f}",
+            "Effective_Stock": "{:,.0f}",
+            "Sales_Qty": "{:,.0f}",
+            "Net_Sales": "Rs. {:,.0f}",
+            f"{pw_period}_Avg_Qty": "{:,.1f}",
+            "Cover_Mo": "{:.1f}",
+            "Target_Qty": "{:,.0f}",
+            "Shortage_Qty": "{:,.0f}",
+            "Excess_Qty": "{:,.0f}",
+            "Old180_Qty": "{:,.0f}",
+        },
+        row_bg_fn=lambda r: (
+            "#fee2e2"
+            if r.get("Recommendation") == "Replenish"
+            else (
+                "#ffedd5"
+                if r.get("Recommendation") in ("IBT (Transfer Out)", "No Sales - Clear/IBT")
+                else "#dcfce7"
+            )
+        ),
+        remark_cols={"Remark"},
     )
 
 # ================= TAB 10: ACTIONS (NO GUIDE BOX, STEP-BY-STEP ACTIONS, NO 'IST' WORD) =================
@@ -2652,9 +3000,11 @@ with tab_exp:
         unified_age_df.to_excel(writer, sheet_name="Ageing_Buckets_and_Sales", index=False)
         if not sold_not_in_age_df.empty:
             sold_not_in_age_df.to_excel(writer, sheet_name="Sold_Not_In_Ageing", index=False)
-        staff_leaderboard.to_excel(writer, sheet_name="Salesman_KPIs_and_Ach", index=False)
+        staff_leaderboard.to_excel(writer, sheet_name="Salesman_Performance", index=False)
         unified_staff_df.to_excel(writer, sheet_name="Salesman_Category_Unified", index=False)
-        wow_summary_df.to_excel(writer, sheet_name="Staff_WOW_Bill_Summary", index=False)
+        wow_summary_df.to_excel(writer, sheet_name="Staff_Bill_Wise_Report", index=False)
+        if not pwr_df.empty:
+            pwr_df.to_excel(writer, sheet_name="Product_Wise_Report", index=False)
         if not pos_bill_df.empty:
             _exp_bd = pos_bill_df[bill_detail_cols].sort_values("Bill_Net_Sales_Rs", ascending=False).copy()
             if pd.api.types.is_datetime64_any_dtype(_exp_bd["BillDate"]):
