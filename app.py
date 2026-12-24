@@ -2636,6 +2636,8 @@ with tab_staff:
 
     st.markdown("**1. Salesman Performance**")
     def _sp_cell_css(col, val, row):
+        if col in ("Rank", "Salesman"):
+            return "background:#eef2f7;color:#0f172a;font-weight:600;"
         if pd.isna(val) or not isinstance(val, (int, float, np.number)):
             return ""
         v = float(val)
@@ -2674,9 +2676,9 @@ with tab_staff:
         remark_cols={"Remark & Action Plan"},
     )
 
-    # 2. Salesman x Category Contribution (Target-Based %, NO Net Sale cols per category, Highlight < Target %)
+    # 2. Salesman x Category Contribution (Per-Category Net Sale + Target % Contrib, NO Total Net Sale column)
     st.divider()
-    st.markdown("**2. Salesman × Category Contribution (Target % Based — Highlight if < Target %)**")
+    st.markdown("**2. Salesman × Category Contribution (Category Net Sale & Target % — Highlight if < Target %)**")
     if not staff_sales_df.empty:
         _tgt_key_map = {_canonical_text_key(k): v for k, v in CATEGORY_CONTRIB_TARGETS.items()}
         staff_cat_raw = staff_sales_df.groupby(["Salesman", "Category"], as_index=False).agg(Net_Sales=("NetSales", "sum"))
@@ -2684,23 +2686,30 @@ with tab_staff:
         staff_totals = piv_net.sum(axis=1)
         piv_pct = piv_net.div(staff_totals.replace(0, np.nan), axis=0).fillna(0) * 100
 
-        unified_staff_df = staff_leaderboard[["Salesman", "Net Sale", "Sale Con.%"]].copy()
+        unified_staff_df = staff_leaderboard[["Salesman"]].copy()
         _col_target_map = {}
-        _target_summary_row = {"Salesman": "TARGET %", "Net Sale": np.nan, "Sale Con.%": np.nan}
+        _target_summary_row = {"Salesman": "TARGET %"}
+        fmt_unified = {}
 
         for cat_col in piv_net.columns:
             _t_val = float(_tgt_key_map.get(_canonical_text_key(cat_col), 0.0))
-            _disp_col = f"{cat_col} (Tgt {_t_val:.0f}%)" if _t_val > 0 else f"{cat_col} (%)"
-            unified_staff_df[_disp_col] = unified_staff_df["Salesman"].map(piv_pct[cat_col]).fillna(0)
-            _col_target_map[_disp_col] = _t_val
-            _target_summary_row[_disp_col] = _t_val
+            _sale_col = f"{cat_col}_Sale_Rs"
+            _pct_col = f"{cat_col} (Tgt {_t_val:.0f}%)" if _t_val > 0 else f"{cat_col} (%)"
+            unified_staff_df[_sale_col] = unified_staff_df["Salesman"].map(piv_net[cat_col]).fillna(0)
+            unified_staff_df[_pct_col] = unified_staff_df["Salesman"].map(piv_pct[cat_col]).fillna(0)
+            _col_target_map[_pct_col] = _t_val
+            _target_summary_row[_sale_col] = np.nan
+            _target_summary_row[_pct_col] = _t_val
+            fmt_unified[_sale_col] = "Rs. {:,.0f}"
+            fmt_unified[_pct_col] = "{:.1f}%"
 
-        # Append a clean Target % reference row at the bottom
         unified_staff_disp = pd.concat([unified_staff_df, pd.DataFrame([_target_summary_row])], ignore_index=True)
 
         def _cat_cell_css(col, val, row):
             if str(row.get("Salesman", "")) == "TARGET %":
-                return "background:#f1f5f9;color:#0f172a;font-weight:700;"
+                return "background:#eef2f7;color:#0f172a;font-weight:700;"
+            if col == "Salesman":
+                return "background:#eef2f7;color:#0f172a;font-weight:600;"
             if pd.isna(val) or not isinstance(val, (int, float, np.number)):
                 return ""
             v = float(val)
@@ -2710,19 +2719,15 @@ with tab_staff:
                     return "background:#fecdd3;color:#9f1239;font-weight:700;"
             return ""
 
-        fmt_unified = {"Net Sale": "Rs. {:,.0f}", "Sale Con.%": "{:.1f}%"}
-        for _dc in _col_target_map:
-            fmt_unified[_dc] = "{:.1f}%"
-
         render_wrapped_table(
             unified_staff_disp,
             fmt_map=fmt_unified,
             row_bg_fn=None,
             cell_style_fn=_cat_cell_css,
-            header_bg_fn=lambda c: "#f1f5f9",
+            header_bg_fn=lambda c: "#eef2f7" if c == "Salesman" else "#f8fafc",
         )
     else:
-        unified_staff_df = pd.DataFrame(columns=["Salesman", "Net Sale", "Sale Con.%"])
+        unified_staff_df = pd.DataFrame(columns=["Salesman"])
         st.info("No data available.")
 
     # 3. Staff Bill Wise report (Strictly Non-Overlapping Slabs — ZERO Double Counting)
