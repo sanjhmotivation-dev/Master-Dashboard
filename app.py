@@ -90,6 +90,26 @@ BUCKET_ORDER = [
     "365+ Days",
 ]
 
+CATEGORY_CONTRIB_TARGETS = {
+    "Baby Gear": 12.0,
+    "Bath & Skin Care": 3.0,
+    "Books & CD's": 0.0,
+    "Clothes & Shoes": 60.0,
+    "Diapering": 4.0,
+    "Fashion Accessories": 1.0,
+    "Feeding & Nursing": 3.0,
+    "GiftCertificate": 0.0,
+    "Gifts": 1.0,
+    "Health & Safety": 1.0,
+    "Moms & Maternity": 0.0,
+    "Nursery": 10.0,
+    "School supplies": 1.0,
+    "Scrap Material": 0.0,
+    "Toys & Gaming": 4.0,
+    "Birthday": 0.0,
+    "Womens Personal Care": 0.0,
+}
+
 
 def clean_pid(series: pd.Series) -> pd.Series:
     """Normalize ProductID so '23827851.0', '0023827851', and '23827851' always match identically."""
@@ -2443,6 +2463,21 @@ with tab_staff:
     else:
         store_period_target = st.number_input("Enter Total Period Store Target (Rs.)", min_value=0.0, value=1500000.0, step=50000.0)
 
+    if target_input_mode.startswith("Month-Wise"):
+        if d_start and d_end:
+            _cur_m = datetime.date(d_start.year, d_start.month, 1)
+            _end_m = datetime.date(d_end.year, d_end.month, 1)
+            _full_mo_sum = 0.0
+            while _cur_m <= _end_m:
+                _full_mo_sum += _tgt_map.get(_cur_m.strftime("%Y-%m"), 0.0)
+                _cur_m = datetime.date(_cur_m.year + (1 if _cur_m.month == 12 else 0), 1 if _cur_m.month == 12 else _cur_m.month + 1, 1)
+            full_month_store_target = _full_mo_sum
+        else:
+            full_month_store_target = sum(_tgt_map.values())
+    else:
+        full_month_store_target = store_period_target
+
+    per_staff_month_target = full_month_store_target / max(int(staff_count_for_target), 1)
     per_staff_target = store_period_target / max(int(staff_count_for_target), 1)
     store_period_net = float(staff_sales_df["NetSales"].sum()) if not staff_sales_df.empty else 0.0
     store_ach_pct = (store_period_net / store_period_target * 100) if store_period_target > 0 else 0.0
@@ -2500,21 +2535,33 @@ with tab_staff:
     _sq = staff_leaderboard["Sales_Qty"].to_numpy(dtype=float)
     _ns = staff_leaderboard["Net_Sales_Rs"].to_numpy(dtype=float)
 
-    staff_leaderboard["Discount_%"] = np.where(_gmrp > 0, _disc / np.where(_gmrp > 0, _gmrp, 1.0) * 100, 0.0)
-    staff_leaderboard["Target_Rs"] = per_staff_target
-    staff_leaderboard["Ach_%"] = np.where(per_staff_target > 0, _ns / (per_staff_target if per_staff_target > 0 else 1.0) * 100, 0.0)
-    staff_leaderboard["Store_Share_%"] = np.where(store_period_net > 0, _ns / (store_period_net if store_period_net > 0 else 1.0) * 100, 0.0)
-    staff_leaderboard["UPT"] = np.where(_ub > 0, _sq / np.where(_ub > 0, _ub, 1.0), 0.0)
-    staff_leaderboard["AVPT_Rs"] = np.where(_ub > 0, _ns / np.where(_ub > 0, _ub, 1.0), 0.0)
-    staff_leaderboard["ASP_Rs"] = np.where(_sq > 0, _ns / np.where(_sq > 0, _sq, 1.0), 0.0)
+    _disc_pct = np.where(_gmrp > 0, _disc / np.where(_gmrp > 0, _gmrp, 1.0) * 100, 0.0)
+    _mo_ach = np.where(per_staff_month_target > 0, _ns / (per_staff_month_target if per_staff_month_target > 0 else 1.0) * 100, 0.0)
+    _mtd_ach = np.where(per_staff_target > 0, _ns / (per_staff_target if per_staff_target > 0 else 1.0) * 100, 0.0)
+    _share = np.where(store_period_net > 0, _ns / (store_period_net if store_period_net > 0 else 1.0) * 100, 0.0)
+    _upt = np.where(_ub > 0, _sq / np.where(_ub > 0, _ub, 1.0), 0.0)
+    _avpt = np.where(_ub > 0, _ns / np.where(_ub > 0, _ub, 1.0), 0.0)
+    _asp = np.where(_sq > 0, _ns / np.where(_sq > 0, _sq, 1.0), 0.0)
 
-    # Auto-generated Deep Remark & Action Plan (sales + KPIs + TY SOH stock check in simple language)
-    _avg_upt = float(staff_leaderboard["UPT"].mean()) if not staff_leaderboard.empty else 0.0
-    _avg_avpt = float(staff_leaderboard["AVPT_Rs"].mean()) if not staff_leaderboard.empty else 0.0
-    _avg_disc = float(staff_leaderboard["Discount_%"].mean()) if not staff_leaderboard.empty else 0.0
+    # Keep numeric leaderboard columns for internal reference / exports
+    staff_leaderboard["Month Target"] = per_staff_month_target
+    staff_leaderboard["MTD Target"] = per_staff_target
+    staff_leaderboard["MRP Sale"] = _gmrp
+    staff_leaderboard["Net Sale"] = _ns
+    staff_leaderboard["Month Ach%"] = _mo_ach
+    staff_leaderboard["MTD Ach%"] = _mtd_ach
+    staff_leaderboard["Discount"] = _disc
+    staff_leaderboard["Discount%"] = _disc_pct
+    staff_leaderboard["Total Qty"] = _sq
+    staff_leaderboard["Total Bill"] = _ub
+    staff_leaderboard["UPT"] = _upt
+    staff_leaderboard["AVPT_Rs"] = _avpt
+    staff_leaderboard["ASP_Rs"] = _asp
+    staff_leaderboard["Sale Con.%"] = _share
 
-    _stk_short_cats = []
-    _stk_exc_cats = []
+    # Auto-generated Remark & Action Plan in simple, clear English (sales + KPIs + TY SOH stock check)
+    _avg_disc = float(staff_leaderboard["Discount%"].mean()) if not staff_leaderboard.empty else 0.0
+    _stk_short_cats, _stk_exc_cats = [], []
     if not merged.empty:
         _cs_short = merged.groupby("Category")["ShortageQty"].sum().sort_values(ascending=False)
         _stk_short_cats = [k for k, v in _cs_short.head(2).items() if v > 0]
@@ -2524,15 +2571,14 @@ with tab_staff:
     _staff_remarks = []
     for _, sr in staff_leaderboard.iterrows():
         s_name = sr["Salesman"]
-        ach = float(sr["Ach_%"])
-        gap = float(sr["Net_Sales_Rs"]) - float(sr["Target_Rs"])
+        mtd_ach = float(sr["MTD Ach%"])
+        gap = float(sr["Net Sale"]) - float(sr["MTD Target"])
         upt = float(sr["UPT"])
         avpt = float(sr["AVPT_Rs"])
-        disc_p = float(sr["Discount_%"])
+        disc_p = float(sr["Discount%"])
 
         s_df = staff_sales_df[staff_sales_df["Salesman"] == s_name]
-        top_cat_str = ""
-        low_cat_str = ""
+        top_cat_str, low_cat_str = "", ""
         if not s_df.empty:
             c_g = s_df.groupby("Category")["NetSales"].sum().sort_values(ascending=False)
             if not c_g.empty:
@@ -2541,92 +2587,142 @@ with tab_staff:
                 low_cat_str = str(c_g.index[-1])
 
         notes = []
-        if ach >= 100:
-            notes.append(f"Target Achieved ({ach:.1f}%, +{format_rs(gap)}).")
+        if mtd_ach >= 100:
+            notes.append(f"MTD Target achieved at {mtd_ach:.0f}% (+{format_rs(gap)}).")
         else:
-            notes.append(f"Target Short ({ach:.1f}%, gap {format_rs(gap)}).")
+            notes.append(f"MTD Target short at {mtd_ach:.0f}% (gap {format_rs(gap)}).")
 
         if top_cat_str:
-            notes.append(f"Strongest: {top_cat_str}.")
+            notes.append(f"Strongest category: {top_cat_str}.")
         if low_cat_str:
-            notes.append(f"Focus category: {low_cat_str}.")
+            notes.append(f"Needs focus in: {low_cat_str}.")
 
-        if upt < _avg_upt and _avg_upt > 0:
-            notes.append(f"UPT kam hai ({upt:.2f} vs team avg {_avg_upt:.2f}) — billing par add-on/combo pitch karein.")
-        if avpt < _avg_avpt and _avg_avpt > 0:
-            notes.append(f"AVPT kam hai (Rs.{avpt:,.0f} vs avg Rs.{_avg_avpt:,.0f}) — higher MRP options dikhayein.")
+        if upt < 3.5:
+            notes.append(f"UPT is below 3.5 ({upt:.2f}) — pitch add-ons and combo packs at billing.")
+        if avpt < 2200:
+            notes.append(f"AVPT is below Rs. 2,200 (Rs. {avpt:,.0f}) — show higher-MRP options and upsell.")
         if disc_p > _avg_disc + 2.0:
-            notes.append(f"Discount zyada hai ({disc_p:.1f}% vs avg {_avg_disc:.1f}%) — full-price fresh stock push karein.")
+            notes.append(f"Discount is high ({disc_p:.1f}% vs team avg {_avg_disc:.1f}%) — push full-price fresh stock.")
 
-        if ach < 100 and _stk_short_cats:
-            notes.append(f"TY SOH check: {', '.join(_stk_short_cats)} me shortage hai — replenishment track karein.")
+        if mtd_ach < 100 and _stk_short_cats:
+            notes.append(f"TY SOH check: shortage in {', '.join(_stk_short_cats)} — follow up on replenishment.")
         elif _stk_exc_cats:
-            notes.append(f"Stock push: {', '.join(_stk_exc_cats)} me excess SOH hai, yahan focus karein.")
+            notes.append(f"Action: push excess TY SOH stock in {', '.join(_stk_exc_cats)}.")
 
         _staff_remarks.append(" ".join(notes))
 
     staff_leaderboard["Remark & Action Plan"] = _staff_remarks
 
-    st.markdown("**1. Salesman Performance**")
-    def _sp_row_bg(row):
-        return "#fee2e2" if float(row.get("Ach_%", 0)) < 100 and float(row.get("Target_Rs", 0)) > 0 else "#f0fdf4"
+    _sp_cols = [
+        "Rank",
+        "Salesman",
+        "Month Target",
+        "MTD Target",
+        "MRP Sale",
+        "Net Sale",
+        "Month Ach%",
+        "MTD Ach%",
+        "Discount",
+        "Discount%",
+        "Total Qty",
+        "Total Bill",
+        "UPT",
+        "AVPT_Rs",
+        "ASP_Rs",
+        "Sale Con.%",
+        "Remark & Action Plan",
+    ]
+    staff_perf_disp = staff_leaderboard[_sp_cols].copy()
 
+    st.markdown("**1. Salesman Performance**")
     def _sp_cell_css(col, val, row):
-        if col == "Ach_%" and pd.notna(val) and float(val) < 100 and float(row.get("Target_Rs", 0)) > 0:
-            return "color:#b91c1c;font-weight:700;"
-        if col == "Net_Sales_Rs" and pd.notna(val) and float(val) < 0:
-            return "color:#b91c1c;font-weight:700;"
+        if pd.isna(val) or not isinstance(val, (int, float, np.number)):
+            return ""
+        v = float(val)
+        if col == "MTD Ach%" and v < 100 and float(row.get("MTD Target", 0)) > 0:
+            return "background:#fecdd3;color:#9f1239;font-weight:700;"
+        if col == "UPT" and v < 3.5:
+            return "background:#fecdd3;color:#9f1239;font-weight:700;"
+        if col == "AVPT_Rs" and v < 2200:
+            return "background:#fecdd3;color:#9f1239;font-weight:700;"
+        if col == "Net Sale" and v < 0:
+            return "background:#fecdd3;color:#9f1239;font-weight:700;"
+        # Explicitly DO NOT highlight Month Ach%
         return ""
 
     render_wrapped_table(
-        staff_leaderboard,
+        staff_perf_disp,
         fmt_map={
-            "Gross_MRP_Rs": "Rs. {:,.0f}",
-            "Net_Sales_Rs": "Rs. {:,.0f}",
-            "Discount_Rs": "Rs. {:,.0f}",
-            "Discount_%": "{:.1f}%",
-            "Target_Rs": "Rs. {:,.0f}",
-            "Ach_%": "{:.1f}%",
-            "Sales_Qty": "{:,.0f}",
-            "Unique_Bills": "{:,.0f}",
-            "Store_Share_%": "{:.1f}%",
+            "Month Target": "{:,.0f}",
+            "MTD Target": "{:,.0f}",
+            "MRP Sale": "{:,.0f}",
+            "Net Sale": "{:,.0f}",
+            "Month Ach%": "{:.0f}%",
+            "MTD Ach%": "{:.0f}%",
+            "Discount": "{:,.0f}",
+            "Discount%": "{:.0f}%",
+            "Total Qty": "{:,.0f}",
+            "Total Bill": "{:,.0f}",
             "UPT": "{:.2f}",
-            "AVPT_Rs": "Rs. {:,.0f}",
-            "ASP_Rs": "Rs. {:,.0f}",
+            "AVPT_Rs": "{:,.0f}",
+            "ASP_Rs": "{:,.0f}",
+            "Sale Con.%": "{:.0f}%",
         },
-        row_bg_fn=_sp_row_bg,
+        row_bg_fn=None,
         cell_style_fn=_sp_cell_css,
-        header_bg_fn=lambda c: "#fff3e0" if c == "Remark & Action Plan" else "#e0f2fe",
+        header_bg_fn=lambda c: "#fff3e0" if c == "Remark & Action Plan" else "#f1f5f9",
         remark_cols={"Remark & Action Plan"},
     )
 
-    # 2. Salesman x Category Contribution (NO Rank, light colors, highlight below-target staff)
+    # 2. Salesman x Category Contribution (Target-Based %, NO Net Sale cols per category, Highlight < Target %)
     st.divider()
-    st.markdown("**2. Salesman × Category Contribution**")
+    st.markdown("**2. Salesman × Category Contribution (Target % Based — Highlight if < Target %)**")
     if not staff_sales_df.empty:
+        _tgt_key_map = {_canonical_text_key(k): v for k, v in CATEGORY_CONTRIB_TARGETS.items()}
         staff_cat_raw = staff_sales_df.groupby(["Salesman", "Category"], as_index=False).agg(Net_Sales=("NetSales", "sum"))
         piv_net = staff_cat_raw.pivot(index="Salesman", columns="Category", values="Net_Sales").fillna(0)
         staff_totals = piv_net.sum(axis=1)
         piv_pct = piv_net.div(staff_totals.replace(0, np.nan), axis=0).fillna(0) * 100
-        unified_staff_df = staff_leaderboard[["Salesman", "Net_Sales_Rs", "Store_Share_%", "Ach_%"]].copy()
+
+        unified_staff_df = staff_leaderboard[["Salesman", "Net Sale", "Sale Con.%"]].copy()
+        _col_target_map = {}
+        _target_summary_row = {"Salesman": "TARGET %", "Net Sale": np.nan, "Sale Con.%": np.nan}
+
         for cat_col in piv_net.columns:
-            unified_staff_df[f"{cat_col}_Sale_Rs"] = unified_staff_df["Salesman"].map(piv_net[cat_col]).fillna(0)
-            unified_staff_df[f"{cat_col}_Contrib_%"] = unified_staff_df["Salesman"].map(piv_pct[cat_col]).fillna(0)
-        _ach_lookup = staff_leaderboard.set_index("Salesman")["Ach_%"].to_dict()
-        unified_disp = unified_staff_df.drop(columns=["Ach_%"])
-        fmt_unified = {"Net_Sales_Rs": "Rs. {:,.0f}", "Store_Share_%": "{:.1f}%"}
-        for cat_col in piv_net.columns:
-            fmt_unified[f"{cat_col}_Sale_Rs"] = "Rs. {:,.0f}"
-            fmt_unified[f"{cat_col}_Contrib_%"] = "{:.1f}%"
+            _t_val = float(_tgt_key_map.get(_canonical_text_key(cat_col), 0.0))
+            _disp_col = f"{cat_col} (Tgt {_t_val:.0f}%)" if _t_val > 0 else f"{cat_col} (%)"
+            unified_staff_df[_disp_col] = unified_staff_df["Salesman"].map(piv_pct[cat_col]).fillna(0)
+            _col_target_map[_disp_col] = _t_val
+            _target_summary_row[_disp_col] = _t_val
+
+        # Append a clean Target % reference row at the bottom
+        unified_staff_disp = pd.concat([unified_staff_df, pd.DataFrame([_target_summary_row])], ignore_index=True)
+
+        def _cat_cell_css(col, val, row):
+            if str(row.get("Salesman", "")) == "TARGET %":
+                return "background:#f1f5f9;color:#0f172a;font-weight:700;"
+            if pd.isna(val) or not isinstance(val, (int, float, np.number)):
+                return ""
+            v = float(val)
+            if col in _col_target_map:
+                _tgt = _col_target_map[col]
+                if _tgt > 0 and v < _tgt:
+                    return "background:#fecdd3;color:#9f1239;font-weight:700;"
+            return ""
+
+        fmt_unified = {"Net Sale": "Rs. {:,.0f}", "Sale Con.%": "{:.1f}%"}
+        for _dc in _col_target_map:
+            fmt_unified[_dc] = "{:.1f}%"
 
         render_wrapped_table(
-            unified_disp,
+            unified_staff_disp,
             fmt_map=fmt_unified,
-            row_bg_fn=lambda r: "#fee2e2" if (_ach_lookup.get(r["Salesman"], 100) < 100 and per_staff_target > 0) else "#f0fdf4",
-            header_bg_fn=lambda c: "#eff6ff" if c.endswith("_Sale_Rs") else ("#fef9c3" if c.endswith("_Contrib_%") else "#e2e8f0"),
+            row_bg_fn=None,
+            cell_style_fn=_cat_cell_css,
+            header_bg_fn=lambda c: "#f1f5f9",
         )
     else:
-        unified_staff_df = pd.DataFrame(columns=["Salesman", "Net_Sales_Rs", "Store_Share_%"])
+        unified_staff_df = pd.DataFrame(columns=["Salesman", "Net Sale", "Sale Con.%"])
         st.info("No data available.")
 
     # 3. Staff Bill Wise report (Strictly Non-Overlapping Slabs — ZERO Double Counting)
@@ -3000,7 +3096,7 @@ with tab_exp:
         unified_age_df.to_excel(writer, sheet_name="Ageing_Buckets_and_Sales", index=False)
         if not sold_not_in_age_df.empty:
             sold_not_in_age_df.to_excel(writer, sheet_name="Sold_Not_In_Ageing", index=False)
-        staff_leaderboard.to_excel(writer, sheet_name="Salesman_Performance", index=False)
+        staff_perf_disp.to_excel(writer, sheet_name="Salesman_Performance", index=False)
         unified_staff_df.to_excel(writer, sheet_name="Salesman_Category_Unified", index=False)
         wow_summary_df.to_excel(writer, sheet_name="Staff_Bill_Wise_Report", index=False)
         if not pwr_df.empty:
