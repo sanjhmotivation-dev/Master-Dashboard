@@ -1216,7 +1216,7 @@ with st.expander("📂 Data Files, Store Name, Analysis Date & Cover Rules (Clic
     with u2:
         sales_file = st.file_uploader("2. TY Sales Report (Product Wise Sale - CSV/Excel)", type=["csv", "xlsx", "xls"])
     with u3:
-        ageing_file = st.file_uploader("3. Product Ageing Report (CSV/Excel)", type=["csv", "xlsx", "xls"])
+        ageing_file = st.file_uploader("3. Product Ageing Report (Optional - CSV/Excel)", type=["csv", "xlsx", "xls"])
 
     st.markdown("##### Last Year (LY) Comparison & Analysis Settings")
     u4, u5, u_git, u6, u7 = st.columns([1.05, 1.05, 1.05, 0.95, 0.95])
@@ -1404,37 +1404,66 @@ f_ageing["Old180MRP"] = np.where(f_ageing["AgeDays"] > 180, f_ageing["StockMRP"]
 # ---------------------------------------------------------
 # CORE MERGED LINE-LEVEL ENGINE
 # ---------------------------------------------------------
-GROUP_KEYS = ["Category", "SubCategory", "Brand", "ProductType", "ProductID", "Product", "AgeGroup", "Gender"]
+ATTR_COLS = ["Category", "SubCategory", "Brand", "ProductType", "Product", "AgeGroup", "Gender"]
 
-stk_grp = f_stock.groupby(GROUP_KEYS, as_index=False).agg(
-    SOH=("SOH", "sum"),
-    StockMRP=("StockMRP", "sum"),
-    AvgMRP=("MRP", "mean"),
+def _agg_by_pid(df_in: pd.DataFrame, metrics_spec: dict, suffix: str = "") -> pd.DataFrame:
+    if df_in.empty:
+        cols = ["ProductID"] + [f"{c}{suffix}" for c in ATTR_COLS] + list(metrics_spec.keys())
+        return pd.DataFrame(columns=cols)
+    work = df_in.copy()
+    work["ProductID"] = work["ProductID"].astype(str).str.strip()
+    work = work[work["ProductID"] != ""]
+    if work.empty:
+        cols = ["ProductID"] + [f"{c}{suffix}" for c in ATTR_COLS] + list(metrics_spec.keys())
+        return pd.DataFrame(columns=cols)
+    agg_dict = {f"{c}{suffix}": (c, "first") for c in ATTR_COLS}
+    agg_dict.update(metrics_spec)
+    return work.groupby("ProductID", as_index=False).agg(**agg_dict)
+
+stk_grp = _agg_by_pid(f_stock, {"SOH": ("SOH", "sum"), "StockMRP": ("StockMRP", "sum"), "AvgMRP": ("MRP", "mean")}, "_stk")
+sls_grp = _agg_by_pid(
+    f_sales,
+    {
+        "SalesQty": ("SalesQty", "sum"),
+        "SalesMRP": ("SalesMRP", "sum"),
+        "NetSales": ("NetSales", "sum"),
+        "DiscountAmt": ("DiscountAmt", "sum"),
+        "SaleUnitMRP": ("MRP", "mean"),
+    },
+    "_sls",
+)
+age_grp = _agg_by_pid(
+    f_ageing,
+    {"MaxAgeDays": ("AgeDays", "max"), "Old180Qty": ("Old180Qty", "sum"), "Old180MRP": ("Old180MRP", "sum")},
+    "_age",
 )
 
-age_grp = f_ageing.groupby(GROUP_KEYS, as_index=False).agg(
-    MaxAgeDays=("AgeDays", "max"),
-    Old180Qty=("Old180Qty", "sum"),
-    Old180MRP=("Old180MRP", "sum"),
-)
+merged = safe_merge(stk_grp, sls_grp, on=["ProductID"], how="outer")
+merged = safe_merge(merged, age_grp, on=["ProductID"], how="left")
 
-sls_grp = f_sales.groupby(GROUP_KEYS, as_index=False).agg(
-    SalesQty=("SalesQty", "sum"),
-    SalesMRP=("SalesMRP", "sum"),
-    NetSales=("NetSales", "sum"),
-    DiscountAmt=("DiscountAmt", "sum"),
-    SaleUnitMRP=("MRP", "mean"),
-)
+# Pick single canonical attribute per ProductID (prefer TY Stock -> TY Sales -> Ageing)
+for _ac in ATTR_COLS:
+    _cs = merged[f"{_ac}_stk"] if f"{_ac}_stk" in merged.columns else pd.Series("", index=merged.index)
+    _cl = merged[f"{_ac}_sls"] if f"{_ac}_sls" in merged.columns else pd.Series("", index=merged.index)
+    _ca = merged[f"{_ac}_age"] if f"{_ac}_age" in merged.columns else pd.Series("", index=merged.index)
+    _pick = _cs.where(_cs.notna() & (~_cs.astype(str).str.strip().isin(["", "Unknown", "nan", "None"])), np.nan)
+    _pick = _pick.fillna(_cl.where(_cl.notna() & (~_cl.astype(str).str.strip().isin(["", "Unknown", "nan", "None"])), np.nan))
+    _pick = _pick.fillna(_ca.where(_ca.notna() & (~_ca.astype(str).str.strip().isin(["", "Unknown", "nan", "None"])), np.nan))
+    _fallback = "Unknown" if _ac != "AgeGroup" else "Free Size / Other"
+    merged[_ac] = _pick.fillna(_fallback).astype(str)
+    for _suf in ("_stk", "_sls", "_age"):
+        if f"{_ac}{_suf}" in merged.columns:
+            merged.drop(columns=[f"{_ac}{_suf}"], inplace=True)
 
-merged = safe_merge(stk_grp, sls_grp, on=GROUP_KEYS, how="outer")
-merged = safe_merge(merged, age_grp, on=GROUP_KEYS, how="left").fillna(0)
+for _mc in ("SOH", "StockMRP", "AvgMRP", "SalesQty", "SalesMRP", "NetSales", "DiscountAmt", "SaleUnitMRP", "MaxAgeDays", "Old180Qty", "Old180MRP"):
+    if _mc in merged.columns:
+        merged[_mc] = pd.to_numeric(merged[_mc], errors="coerce").fillna(0.0)
+    else:
+        merged[_mc] = 0.0
 
 if not git_df.empty and not merged.empty:
-    _git_map = git_df.set_index("ProductID")["GITQty"].to_dict()
+    _git_map = git_df.groupby("ProductID")["GITQty"].sum().to_dict()
     merged["GITQty"] = merged["ProductID"].map(_git_map).fillna(0.0).astype(float)
-    # Allocate GIT proportionally if same ProductID spans multiple size/gender rows
-    _pid_row_cnt = merged.groupby("ProductID")["ProductID"].transform("count").replace(0, 1)
-    merged["GITQty"] = merged["GITQty"] / _pid_row_cnt
 else:
     merged["GITQty"] = 0.0
 merged["EffectiveStock"] = merged["SOH"] + merged["GITQty"]
@@ -1460,9 +1489,10 @@ merged["ShortageMRP"] = merged["ShortageQty"] * merged["UnitMRP"]
 
 
 def classify_status(row):
-    if row["MonthlyRunRate"] == 0 and row["SOH"] > 0:
+    eff = row["EffectiveStock"]
+    if row["MonthlyRunRate"] == 0 and eff > 0:
         return "No Sales"
-    if row["SOH"] == 0 and row["MonthlyRunRate"] > 0:
+    if eff == 0 and row["MonthlyRunRate"] > 0:
         return "Stockout (0 SOH)"
     if row["CoverMonths"] < 1.0:
         return "Low (<1 mo)"
@@ -1535,7 +1565,7 @@ st.divider()
 # ---------------------------------------------------------
 # TABS (10 CLEAN TABS)
 # ---------------------------------------------------------
-tab_ov, tab_yoy_stk, tab_yoy_sls, tab_deg, tab_bga, tab_cat, tab_age, tab_staff, tab_pwr, tab_act, tab_exp = st.tabs(
+tab_ov, tab_yoy_stk, tab_yoy_sls, tab_deg, tab_bga, tab_cat, tab_age, tab_staff, tab_pwr, tab_exp = st.tabs(
     [
         "Overview",
         "TY vs LY Stock",
@@ -1546,7 +1576,6 @@ tab_ov, tab_yoy_stk, tab_yoy_sls, tab_deg, tab_bga, tab_cat, tab_age, tab_staff,
         "Ageing (30/90/180/270/365+)",
         "Salesman Performance",
         "Product Wise Report",
-        "Actions (Reorder & Liquidation)",
         "Export & Email Report",
     ]
 )
@@ -1651,22 +1680,44 @@ with tab_yoy_stk:
         yoy_stk_df = pd.DataFrame()
         soh_vs_sales_sub = pd.DataFrame()
     else:
+        _ys_all_cats = sorted(set(f_stock["Category"].dropna().astype(str)).union(set(f_ly_stock["Category"].dropna().astype(str))))
+        _ys_f1, _ys_f2, _ys_f3 = st.columns([1.2, 1.2, 1.3])
+        with _ys_f1:
+            _ys_sel_cats = st.multiselect("🏷️ Filter Category", options=_ys_all_cats, default=[], key="yoy_stk_cat_ms")
+        _ty_s_view = f_stock[f_stock["Category"].isin(_ys_sel_cats)] if _ys_sel_cats else f_stock
+        _ly_s_view = f_ly_stock[f_ly_stock["Category"].isin(_ys_sel_cats)] if _ys_sel_cats else f_ly_stock
+        _ty_sl_view = f_sales[f_sales["Category"].isin(_ys_sel_cats)] if _ys_sel_cats else f_sales
+        _ly_sl_view = f_ly_sales[f_ly_sales["Category"].isin(_ys_sel_cats)] if _ys_sel_cats else f_ly_sales
+
+        _ys_all_subs = sorted(set(_ty_s_view["SubCategory"].dropna().astype(str)).union(set(_ly_s_view["SubCategory"].dropna().astype(str))))
+        with _ys_f2:
+            _ys_sel_subs = st.multiselect("Filter Sub-Category", options=_ys_all_subs, default=[], key="yoy_stk_sub_ms")
+        if _ys_sel_subs:
+            _ty_s_view = _ty_s_view[_ty_s_view["SubCategory"].isin(_ys_sel_subs)]
+            _ly_s_view = _ly_s_view[_ly_s_view["SubCategory"].isin(_ys_sel_subs)]
+            _ty_sl_view = _ty_sl_view[_ty_sl_view["SubCategory"].isin(_ys_sel_subs)]
+            _ly_sl_view = _ly_sl_view[_ly_sl_view["SubCategory"].isin(_ys_sel_subs)]
+        with _ys_f3:
+            stk_slice = st.radio(
+                "View By:",
+                options=["Category", "SubCategory", "ProductType"],
+                format_func=lambda x: {"Category": "Category", "SubCategory": "Sub-Category", "ProductType": "Product Type"}[x],
+                horizontal=True,
+                key="stk_yoy_radio",
+            )
+
+        _v_ty_q = float(_ty_s_view["SOH"].sum())
+        _v_ly_q = float(_ly_s_view["SOH"].sum())
+        _v_ty_m = float(_ty_s_view["StockMRP"].sum())
+        _v_ly_m = float(_ly_s_view["StockMRP"].sum())
         sk1, sk2, sk3, sk4 = st.columns(4)
-        sk1.metric("TY SOH QTY", f"{tot_soh:,.0f} Qty", f"LY: {ly_soh_qty:,.0f} Qty ({pct_change_safe(tot_soh, ly_soh_qty):+.1f}%)")
-        sk2.metric("SOH QTY GAP (TY - LY)", f"{tot_soh - ly_soh_qty:+,.0f} Qty", f"Var: {pct_change_safe(tot_soh, ly_soh_qty):+.1f}%")
-        sk3.metric("TY SOH MRP", format_rs(tot_soh_mrp), f"LY: {format_rs(ly_soh_mrp)} ({pct_change_safe(tot_soh_mrp, ly_soh_mrp):+.1f}%)")
-        sk4.metric("SOH MRP GAP (TY - LY)", format_rs(tot_soh_mrp - ly_soh_mrp), f"Var: {pct_change_safe(tot_soh_mrp, ly_soh_mrp):+.1f}%")
+        sk1.metric("TY SOH QTY", f"{_v_ty_q:,.0f} Qty", f"LY: {_v_ly_q:,.0f} Qty ({pct_change_safe(_v_ty_q, _v_ly_q):+.1f}%)")
+        sk2.metric("SOH QTY GAP (TY - LY)", f"{_v_ty_q - _v_ly_q:+,.0f} Qty", f"Var: {pct_change_safe(_v_ty_q, _v_ly_q):+.1f}%")
+        sk3.metric("TY SOH MRP", format_rs(_v_ty_m), f"LY: {format_rs(_v_ly_m)} ({pct_change_safe(_v_ty_m, _v_ly_m):+.1f}%)")
+        sk4.metric("SOH MRP GAP (TY - LY)", format_rs(_v_ty_m - _v_ly_m), f"Var: {pct_change_safe(_v_ty_m, _v_ly_m):+.1f}%")
 
-        stk_slice = st.radio(
-            "🔍 View TY vs LY Stock Gap By:",
-            options=["Category", "SubCategory", "ProductType"],
-            format_func=lambda x: {"Category": "Category", "SubCategory": "Sub-Category", "ProductType": "Product Type"}[x],
-            horizontal=True,
-            key="stk_yoy_radio",
-        )
-
-        ty_k = f_stock.groupby(stk_slice, as_index=False).agg(TY_SOH_Qty=("SOH", "sum"), TY_SOH_MRP=("StockMRP", "sum"))
-        ly_k = f_ly_stock.groupby(stk_slice, as_index=False).agg(LY_SOH_Qty=("SOH", "sum"), LY_SOH_MRP=("StockMRP", "sum"))
+        ty_k = _ty_s_view.groupby(stk_slice, as_index=False).agg(TY_SOH_Qty=("SOH", "sum"), TY_SOH_MRP=("StockMRP", "sum"))
+        ly_k = _ly_s_view.groupby(stk_slice, as_index=False).agg(LY_SOH_Qty=("SOH", "sum"), LY_SOH_MRP=("StockMRP", "sum"))
         yoy_stk_df = ty_k.merge(ly_k, on=stk_slice, how="outer").fillna(0)
         yoy_stk_df["Qty_Gap"] = yoy_stk_df["TY_SOH_Qty"] - yoy_stk_df["LY_SOH_Qty"]
         yoy_stk_df["Qty_Var_%"] = [pct_change_safe(t, l) for t, l in zip(yoy_stk_df["TY_SOH_Qty"], yoy_stk_df["LY_SOH_Qty"])]
@@ -1709,12 +1760,12 @@ with tab_yoy_stk:
 
         st.divider()
         st.markdown("**2. Category & Sub-Category SOH vs Sales % & SOH Gap (TY & LY)**")
-        ty_stk_cs = f_stock.groupby(["Category", "SubCategory"], as_index=False).agg(TY_SOH_Qty=("SOH", "sum"), TY_SOH_MRP=("StockMRP", "sum"))
-        ly_stk_cs = f_ly_stock.groupby(["Category", "SubCategory"], as_index=False).agg(LY_SOH_Qty=("SOH", "sum"), LY_SOH_MRP=("StockMRP", "sum"))
-        ty_sls_cs = f_sales.groupby(["Category", "SubCategory"], as_index=False).agg(TY_Sales_Qty=("SalesQty", "sum"), TY_Net_Sales=("NetSales", "sum"))
+        ty_stk_cs = _ty_s_view.groupby(["Category", "SubCategory"], as_index=False).agg(TY_SOH_Qty=("SOH", "sum"), TY_SOH_MRP=("StockMRP", "sum"))
+        ly_stk_cs = _ly_s_view.groupby(["Category", "SubCategory"], as_index=False).agg(LY_SOH_Qty=("SOH", "sum"), LY_SOH_MRP=("StockMRP", "sum"))
+        ty_sls_cs = _ty_sl_view.groupby(["Category", "SubCategory"], as_index=False).agg(TY_Sales_Qty=("SalesQty", "sum"), TY_Net_Sales=("NetSales", "sum"))
         ly_sls_cs = (
-            f_ly_sales.groupby(["Category", "SubCategory"], as_index=False).agg(LY_Sales_Qty=("SalesQty", "sum"), LY_Net_Sales=("NetSales", "sum"))
-            if not f_ly_sales.empty
+            _ly_sl_view.groupby(["Category", "SubCategory"], as_index=False).agg(LY_Sales_Qty=("SalesQty", "sum"), LY_Net_Sales=("NetSales", "sum"))
+            if not _ly_sl_view.empty
             else pd.DataFrame(columns=["Category", "SubCategory", "LY_Sales_Qty", "LY_Net_Sales"])
         )
 
@@ -1913,8 +1964,10 @@ with tab_bga:
         Excess_MRP=("ExcessMRP", "sum"),
     )
     brand_tbl["Cover_Mo"] = np.where(brand_tbl["Monthly_Avg_Qty"] > 0, brand_tbl["SOH_Qty"] / brand_tbl["Monthly_Avg_Qty"], 0.0)
-    brand_tbl["Sales_Share_%"] = np.where(tot_net_sales > 0, brand_tbl["Net_Sales"] / tot_net_sales * 100, 0.0)
-    brand_tbl["SOH_Share_%"] = np.where(tot_soh_mrp > 0, brand_tbl["SOH_MRP"] / tot_soh_mrp * 100, 0.0)
+    brand_tbl["SOH_Share_Qty_%"] = np.where(tot_soh > 0, brand_tbl["SOH_Qty"] / tot_soh * 100, 0.0)
+    brand_tbl["SOH_Share_MRP_%"] = np.where(tot_soh_mrp > 0, brand_tbl["SOH_MRP"] / tot_soh_mrp * 100, 0.0)
+    brand_tbl["Sales_Share_Qty_%"] = np.where(tot_sales_qty > 0, brand_tbl["Sales_Qty"] / tot_sales_qty * 100, 0.0)
+    brand_tbl["Sales_Share_Val_%"] = np.where(tot_net_sales > 0, brand_tbl["Net_Sales"] / tot_net_sales * 100, 0.0)
     brand_tbl = brand_tbl.sort_values("Net_Sales", ascending=False)
     st.dataframe(
         brand_tbl.style.format(
@@ -1930,8 +1983,10 @@ with tab_bga:
                 "Shortage_MRP": "Rs. {:,.0f}",
                 "Excess_Qty": "{:,.0f}",
                 "Excess_MRP": "Rs. {:,.0f}",
-                "Sales_Share_%": "{:.1f}%",
-                "SOH_Share_%": "{:.1f}%",
+                "SOH_Share_Qty_%": "{:.1f}%",
+                "SOH_Share_MRP_%": "{:.1f}%",
+                "Sales_Share_Qty_%": "{:.1f}%",
+                "Sales_Share_Val_%": "{:.1f}%",
             }
         ),
         use_container_width=True,
@@ -1953,8 +2008,10 @@ with tab_bga:
         Excess_MRP=("ExcessMRP", "sum"),
     )
     gender_tbl["Cover_Mo"] = np.where(gender_tbl["Monthly_Avg_Qty"] > 0, gender_tbl["SOH_Qty"] / gender_tbl["Monthly_Avg_Qty"], 0.0)
-    gender_tbl["SOH_Share_%"] = np.where(tot_soh > 0, gender_tbl["SOH_Qty"] / tot_soh * 100, 0.0)
-    gender_tbl["Sales_Share_%"] = np.where(tot_sales_qty > 0, gender_tbl["Sales_Qty"] / tot_sales_qty * 100, 0.0)
+    gender_tbl["SOH_Share_Qty_%"] = np.where(tot_soh > 0, gender_tbl["SOH_Qty"] / tot_soh * 100, 0.0)
+    gender_tbl["SOH_Share_MRP_%"] = np.where(tot_soh_mrp > 0, gender_tbl["SOH_MRP"] / tot_soh_mrp * 100, 0.0)
+    gender_tbl["Sales_Share_Qty_%"] = np.where(tot_sales_qty > 0, gender_tbl["Sales_Qty"] / tot_sales_qty * 100, 0.0)
+    gender_tbl["Sales_Share_Val_%"] = np.where(tot_net_sales > 0, gender_tbl["Net_Sales"] / tot_net_sales * 100, 0.0)
     gender_tbl = gender_tbl.sort_values("Net_Sales", ascending=False)
     st.dataframe(
         gender_tbl.style.format(
@@ -1970,8 +2027,10 @@ with tab_bga:
                 "Shortage_MRP": "Rs. {:,.0f}",
                 "Excess_Qty": "{:,.0f}",
                 "Excess_MRP": "Rs. {:,.0f}",
-                "SOH_Share_%": "{:.1f}%",
-                "Sales_Share_%": "{:.1f}%",
+                "SOH_Share_Qty_%": "{:.1f}%",
+                "SOH_Share_MRP_%": "{:.1f}%",
+                "Sales_Share_Qty_%": "{:.1f}%",
+                "Sales_Share_Val_%": "{:.1f}%",
             }
         ),
         use_container_width=True,
@@ -2092,16 +2151,18 @@ with tab_age:
     # Map each ProductID's Ageing Bucket onto Sales so 100% of Sales Qty & Net Sales are reconciled
     sls_by_pid = f_sales.groupby("ProductID", as_index=False).agg(Sales_Qty=("SalesQty", "sum"), Net_Sales=("NetSales", "sum"))
 
-    pid_age_map_df = (
-        f_ageing[f_ageing["ProductID"] != ""]
-        .groupby("ProductID", as_index=False)
-        .agg(AgeDays=("AgeDays", "max"), AgeBucket=("AgeBucket", "first"))
+    _fa_valid = f_ageing[f_ageing["ProductID"] != ""].copy()
+    _fa_valid["_is_aged"] = _fa_valid["AgeBucket"] != "Fresh Stock (Not in Ageing)"
+    pid_age_map_df = _fa_valid.groupby("ProductID", as_index=False).agg(
+        AgeDays=("AgeDays", "max"),
+        HasAged=("_is_aged", "any"),
     )
     pid_age_map_df["AgeBucket"] = np.where(
-        pid_age_map_df["AgeBucket"] == "Fresh Stock (Not in Ageing)",
-        "Fresh Stock (Not in Ageing)",
+        pid_age_map_df["HasAged"],
         pid_age_map_df["AgeDays"].apply(age_days_to_bucket),
+        "Fresh Stock (Not in Ageing)",
     )
+    pid_age_map_df = pid_age_map_df.drop(columns=["HasAged"])
 
     sls_with_age = sls_by_pid.merge(pid_age_map_df, on="ProductID", how="left")
     sls_with_age["AgeBucket"] = sls_with_age["AgeBucket"].fillna("Sold-Out (Not in Ageing / Not in SOH)")
@@ -2960,6 +3021,27 @@ with tab_pwr:
             return f"Healthy stock cover ({row['CoverMonths']:.1f} mo vs target {row['TargetMonths']:.1f} mo){git_note}."
 
         pwr_base["Recommendation"] = pwr_base.apply(_pwr_rec, axis=1)
+        pwr_base["Action_Step"] = np.where(
+            (pwr_base["ShortageQty"] > 0) & (pwr_base["EffectiveStock"] == 0),
+            "Step 1 (Urgent): Raise Immediate Indent — 0 Stock",
+            np.where(
+                (pwr_base["ShortageQty"] > 0) & (pwr_base["CoverMonths"] < 1.0),
+                "Step 2 (This Week): Priority Reorder — Cover < 1 Month",
+                np.where(
+                    pwr_base["ShortageQty"] > 0,
+                    "Step 3 (Next Cycle): Add to Weekly Replenishment Indent",
+                    np.where(
+                        pwr_base["Old180Qty"] > 0,
+                        "Step 1 (Immediate): Front Display + Clearance Discount",
+                        np.where(
+                            pwr_base["Recommendation"].isin(["IBT (Transfer Out)", "No Sales - Clear/IBT"]),
+                            "Step 2 (Control): Hold Fresh Indent & Plan IBT / Bundle",
+                            "No Action Needed",
+                        ),
+                    ),
+                ),
+            ),
+        )
         pwr_base["Remark"] = pwr_base.apply(_pwr_remark, axis=1)
 
         if pw_cats:
@@ -2998,6 +3080,7 @@ with tab_pwr:
                     "ExcessQty",
                     "Old180Qty",
                     "Recommendation",
+                    "Action_Step",
                     "Remark",
                 ]
             ]
@@ -3022,7 +3105,7 @@ with tab_pwr:
     else:
         pwr_df = pd.DataFrame()
 
-    st.caption(f"Showing {len(pwr_df):,} ProductIDs | Light Red = Replenish | Light Orange = IBT / Excess | Light Green = Healthy")
+    st.caption(f"Showing {len(pwr_df):,} ProductIDs | Period Avg scales to {pw_period}; Target/Shortage/Excess use Monthly Cover | Light Red = Replenish | Light Orange = IBT / Excess | Light Green = Healthy")
     render_wrapped_table(
         pwr_df.head(500),
         fmt_map={
@@ -3051,46 +3134,35 @@ with tab_pwr:
         remark_cols={"Remark"},
     )
 
-# ================= TAB 10: ACTIONS (NO GUIDE BOX, STEP-BY-STEP ACTIONS, NO 'IST' WORD) =================
-with tab_act:
-    st.subheader("🎯 Action Plan: When to Take Which Step & How to Manage Inventory")
-
-    c_act1, c_act2 = st.columns(2)
-    with c_act1:
-        st.markdown("#### 🚨 Priority Replenishment / Indent List (Shortage)")
-        reorder_df = (
-            merged[merged["ShortageQty"] > 0]
-            .sort_values(["ShortageMRP", "MonthlyRunRate"], ascending=False)[
-                ["ProductID", "Category", "SubCategory", "Brand", "Product", "AgeGroup", "Gender", "SOH", "MonthlyRunRate", "TargetQty", "ShortageQty", "ShortageMRP", "Status"]
-            ]
-            .rename(columns={"SOH": "SOH_Qty", "MonthlyRunRate": "Monthly_Avg_Qty"})
-        )
-        reorder_df["Action_Step"] = np.where(
-            reorder_df["SOH_Qty"] == 0,
-            "Step 1 (Urgent): Raise Immediate Indent — 0 SOH Stockout",
-            np.where(
-                reorder_df["Status"] == "Low (<1 mo)",
-                "Step 2 (This Week): Priority Reorder — Cover < 1 Month",
-                "Step 3 (Next Cycle): Add to Weekly Replenishment Indent",
-            ),
-        )
-        st.dataframe(reorder_df.head(150), use_container_width=True, hide_index=True)
-
-    with c_act2:
-        st.markdown("#### 📦 Overstock & 180+ Days Liquidation List (Excess)")
-        excess_df = (
-            merged[(merged["ExcessQty"] > 0) | (merged["Old180Qty"] > 0)]
-            .sort_values(["Old180MRP", "ExcessMRP"], ascending=False)[
-                ["ProductID", "Category", "SubCategory", "Brand", "Product", "AgeGroup", "Gender", "SOH", "Old180Qty", "ExcessQty", "ExcessMRP", "Status"]
-            ]
-            .rename(columns={"SOH": "SOH_Qty"})
-        )
-        excess_df["Action_Step"] = np.where(
-            excess_df["Old180Qty"] > 0,
-            "Step 1 (Immediate): Move to Front Display + Apply Clearance Discount / Scheme",
-            "Step 2 (Control): Hold Fresh Indent & Bundle with Fast-Moving Items",
-        )
-        st.dataframe(excess_df.head(150), use_container_width=True, hide_index=True)
+# Compute Priority Replenishment & Excess lists silently for Excel export (Actions UI merged into Product Wise Report to remove duplicates)
+reorder_df = (
+    merged[merged["ShortageQty"] > 0]
+    .sort_values(["ShortageMRP", "MonthlyRunRate"], ascending=False)[
+        ["ProductID", "Category", "SubCategory", "Brand", "Product", "AgeGroup", "Gender", "SOH", "GITQty", "EffectiveStock", "MonthlyRunRate", "TargetQty", "ShortageQty", "ShortageMRP", "Status"]
+    ]
+    .rename(columns={"SOH": "SOH_Qty", "GITQty": "GIT_Qty", "EffectiveStock": "Effective_Stock", "MonthlyRunRate": "Monthly_Avg_Qty"})
+)
+reorder_df["Action_Step"] = np.where(
+    reorder_df["Effective_Stock"] == 0,
+    "Step 1 (Urgent): Raise Immediate Indent — 0 Stock",
+    np.where(
+        reorder_df["Status"] == "Low (<1 mo)",
+        "Step 2 (This Week): Priority Reorder — Cover < 1 Month",
+        "Step 3 (Next Cycle): Add to Weekly Replenishment Indent",
+    ),
+)
+excess_df = (
+    merged[(merged["ExcessQty"] > 0) | (merged["Old180Qty"] > 0)]
+    .sort_values(["Old180MRP", "ExcessMRP"], ascending=False)[
+        ["ProductID", "Category", "SubCategory", "Brand", "Product", "AgeGroup", "Gender", "SOH", "GITQty", "Old180Qty", "ExcessQty", "ExcessMRP", "Status"]
+    ]
+    .rename(columns={"SOH": "SOH_Qty", "GITQty": "GIT_Qty"})
+)
+excess_df["Action_Step"] = np.where(
+    excess_df["Old180Qty"] > 0,
+    "Step 1 (Immediate): Move to Front Display + Apply Clearance Discount / Scheme",
+    "Step 2 (Control): Hold Fresh Indent & Bundle with Fast-Moving Items",
+)
 
 # ================= TAB 11: EXPORT & EMAIL =================
 with tab_exp:
@@ -3154,61 +3226,159 @@ with tab_exp:
                 ],
             }
         )
-        summary_sheet.to_excel(writer, sheet_name="Executive_Summary", index=False)
+        wb = writer.book
+        _hdr_blue = wb.add_format({"bold": True, "bg_color": "#E8F0FE", "font_color": "#0F172A", "border": 1, "border_color": "#CBD5E1", "text_wrap": True, "valign": "vcenter", "align": "center"})
+        _hdr_slate = wb.add_format({"bold": True, "bg_color": "#EEF2F7", "font_color": "#0F172A", "border": 1, "border_color": "#CBD5E1", "text_wrap": True, "valign": "vcenter", "align": "center"})
+        _hdr_pink = wb.add_format({"bold": True, "bg_color": "#FCE4EC", "font_color": "#881337", "border": 1, "border_color": "#CBD5E1", "text_wrap": True, "valign": "vcenter", "align": "center"})
+        _hdr_peach = wb.add_format({"bold": True, "bg_color": "#FEF3C7", "font_color": "#78350F", "border": 1, "border_color": "#CBD5E1", "text_wrap": True, "valign": "vcenter", "align": "center"})
+        _hdr_orange = wb.add_format({"bold": True, "bg_color": "#FFEDD5", "font_color": "#9A3412", "border": 1, "border_color": "#CBD5E1", "text_wrap": True, "valign": "vcenter", "align": "center"})
+
+        _cf_red = wb.add_format({"bg_color": "#FEE2E2", "font_color": "#991B1B", "bold": True})
+        _cf_orange = wb.add_format({"bg_color": "#FFEDD5", "font_color": "#9A3412", "bold": True})
+        _cf_green = wb.add_format({"bg_color": "#DCFCE7", "font_color": "#166534"})
+        _fmt_summary_row = wb.add_format({"bold": True, "bg_color": "#EEF2F7", "font_color": "#0F172A", "border": 1, "border_color": "#CBD5E1"})
+        _fmt_wrap_cell = wb.add_format({"text_wrap": True, "valign": "top", "border": 1, "border_color": "#E2E8F0"})
+        _fmt_plain_cell = wb.add_format({"valign": "vcenter", "border": 1, "border_color": "#E2E8F0"})
+        _fmt_num = wb.add_format({"num_format": "#,##0", "valign": "vcenter", "border": 1, "border_color": "#E2E8F0"})
+        _fmt_dec = wb.add_format({"num_format": "#,##0.0", "valign": "vcenter", "border": 1, "border_color": "#E2E8F0"})
+        _fmt_pct = wb.add_format({"num_format": '0.0"%"', "valign": "vcenter", "border": 1, "border_color": "#E2E8F0"})
+        _fmt_rs = wb.add_format({"num_format": '"Rs. "#,##0', "valign": "vcenter", "border": 1, "border_color": "#E2E8F0"})
+
+        _text_wrap_cols = {"DE GROWTH REASON", "Plan of Action", "Degrowth Reason", "Remark", "Action_Step"}
+        _excess_cols = {"Excess_Qty", "ExcessQty", "Excess_MRP", "ExcessMRP", "Old180Qty", "Old180_Qty", "Old180MRP"}
+        _short_cols = {"Shortage_Qty", "ShortageQty", "Shortage_MRP", "ShortageMRP"}
+        _gap_cols = {"NET %", "QTY %", "GAP", "Qty Gap", "Qty_Gap", "MRP_Gap", "SOH_Qty_Gap", "SOH_MRP_Gap", "Qty_Var_%", "MRP_Var_%"}
+        _slate_cols = {"Rank", "Salesman"}
+        _status_cols = {"Status", "Recommendation", "Action_Step"}
+
+        def _write_styled_sheet(df_in: pd.DataFrame, s_name: str, is_salesman_perf: bool = False, is_cat_contrib: bool = False):
+            clean_name = re.sub(r"[\[\]\:\*\?\/\\]", "_", str(s_name))[:31]
+            if df_in is None or df_in.empty:
+                return
+            work = df_in.copy()
+            # Replace inf/-inf so Excel never writes #NUM! or errors
+            work = work.replace([np.inf, -np.inf], 0)
+            work.to_excel(writer, sheet_name=clean_name, index=False)
+            ws = writer.sheets[clean_name]
+            n_rows, n_cols = work.shape
+            ws.set_row(0, 28)
+            ws.freeze_panes(1, 0)
+            ws.autofilter(0, 0, n_rows, n_cols - 1)
+
+            for c_idx, col_name in enumerate(work.columns):
+                cn = str(col_name)
+                if cn in _text_wrap_cols:
+                    ws.write(0, c_idx, cn, _hdr_peach)
+                    col_w = 44
+                elif cn in _excess_cols:
+                    ws.write(0, c_idx, cn, _hdr_orange)
+                    col_w = 15
+                elif cn in _gap_cols or cn in _short_cols:
+                    ws.write(0, c_idx, cn, _hdr_pink)
+                    col_w = 15
+                elif cn in _slate_cols:
+                    ws.write(0, c_idx, cn, _hdr_slate)
+                    col_w = 18 if cn == "Salesman" else 8
+                else:
+                    ws.write(0, c_idx, cn, _hdr_blue)
+                    sample_len = max([len(cn)] + [len(str(x)) for x in work[col_name].head(30).tolist()])
+                    col_w = min(max(sample_len + 3, 12), 28)
+
+                is_num = pd.api.types.is_numeric_dtype(work[col_name])
+                if cn in _text_wrap_cols:
+                    ws.set_column(c_idx, c_idx, col_w, _fmt_wrap_cell)
+                elif is_num:
+                    if "%" in cn or "Pct" in cn:
+                        ws.set_column(c_idx, c_idx, col_w, _fmt_pct)
+                    elif any(k in cn for k in ("MRP", "Net_Sale", "Net Sale", "Sale_Rs", "Discount", "AVPT", "ASP", "Target", "Value", "GAP")):
+                        if cn not in ("Target_Qty", "TargetQty", "Total Qty"):
+                            ws.set_column(c_idx, c_idx, max(col_w, 15), _fmt_rs)
+                        else:
+                            ws.set_column(c_idx, c_idx, col_w, _fmt_num)
+                    elif any(k in cn for k in ("Avg", "Cover", "UPT", "Mo")):
+                        ws.set_column(c_idx, c_idx, col_w, _fmt_dec)
+                    else:
+                        ws.set_column(c_idx, c_idx, col_w, _fmt_num)
+                else:
+                    ws.set_column(c_idx, c_idx, col_w, _fmt_plain_cell)
+
+                # Conditional highlighting on data rows
+                if n_rows >= 1:
+                    if is_num:
+                        # Highlight ANY negative value in light red!
+                        ws.conditional_format(1, c_idx, n_rows, c_idx, {"type": "cell", "criteria": "<", "value": 0, "format": _cf_red})
+                        if cn in _excess_cols:
+                            ws.conditional_format(1, c_idx, n_rows, c_idx, {"type": "cell", "criteria": ">", "value": 0, "format": _cf_orange})
+                        if cn in _short_cols:
+                            ws.conditional_format(1, c_idx, n_rows, c_idx, {"type": "cell", "criteria": ">", "value": 0, "format": _cf_red})
+                        if is_salesman_perf:
+                            if cn == "MTD Ach%":
+                                ws.conditional_format(1, c_idx, n_rows, c_idx, {"type": "cell", "criteria": "<", "value": 100, "format": _cf_red})
+                            elif cn == "UPT":
+                                ws.conditional_format(1, c_idx, n_rows, c_idx, {"type": "cell", "criteria": "<", "value": 3.5, "format": _cf_red})
+                            elif cn == "AVPT_Rs":
+                                ws.conditional_format(1, c_idx, n_rows, c_idx, {"type": "cell", "criteria": "<", "value": 2200, "format": _cf_red})
+                        if is_cat_contrib:
+                            _m = re.search(r"\(Tgt\s+(\d+(?:\.\d+)?)%\)", cn)
+                            if _m:
+                                _tv = float(_m.group(1))
+                                if _tv > 0 and n_rows >= 2:
+                                    # Skip row 1 (TARGET % summary row)
+                                    ws.conditional_format(2, c_idx, n_rows, c_idx, {"type": "cell", "criteria": "<", "value": _tv, "format": _cf_red})
+                    elif cn in _status_cols:
+                        for kw in ("Replenish", "Stockout", "Low (<1 mo)", "Urgent"):
+                            ws.conditional_format(1, c_idx, n_rows, c_idx, {"type": "text", "criteria": "containing", "value": kw, "format": _cf_red})
+                        for kw in ("IBT", "No Sales", "Overstock", "Immediate", "Control"):
+                            ws.conditional_format(1, c_idx, n_rows, c_idx, {"type": "text", "criteria": "containing", "value": kw, "format": _cf_orange})
+                        for kw in ("Covered", "Healthy", "No Action"):
+                            ws.conditional_format(1, c_idx, n_rows, c_idx, {"type": "text", "criteria": "containing", "value": kw, "format": _cf_green})
+
+            # Subtle light tint for TARGET % / TOTAL summary rows
+            _first_col = work.columns[0]
+            for r_idx, fval in enumerate(work[_first_col].tolist(), start=1):
+                _fv = str(fval).strip().upper()
+                if _fv.startswith("TOTAL") or _fv == "TARGET %":
+                    ws.set_row(r_idx, 20, _fmt_summary_row)
+
+        _write_styled_sheet(summary_sheet, "Executive_Summary")
         if not yoy_stk_df.empty:
-            yoy_stk_df.to_excel(writer, sheet_name="TY_vs_LY_Stock_Gap", index=False)
+            _write_styled_sheet(yoy_stk_df, "TY_vs_LY_Stock_Gap")
         if not soh_vs_sales_sub.empty:
-            soh_vs_sales_sub.to_excel(writer, sheet_name="SOH_vs_Sales_SubCat", index=False)
-        sls_cat_yoy.to_excel(writer, sheet_name="Sales_TY_LY_Category", index=False)
-        sls_sub_yoy.to_excel(writer, sheet_name="Sales_TY_LY_SubCategory", index=False)
-        sls_brand_yoy.to_excel(writer, sheet_name="Sales_TY_LY_Brand", index=False)
-        sls_gender_yoy.to_excel(writer, sheet_name="Sales_TY_LY_Gender", index=False)
-        sls_age_yoy.to_excel(writer, sheet_name="Sales_TY_LY_AFS_Size", index=False)
+            _write_styled_sheet(soh_vs_sales_sub, "SOH_vs_Sales_SubCat")
+        _write_styled_sheet(sls_cat_yoy, "Sales_TY_LY_Category")
+        _write_styled_sheet(sls_sub_yoy, "Sales_TY_LY_SubCategory")
+        _write_styled_sheet(sls_brand_yoy, "Sales_TY_LY_Brand")
+        _write_styled_sheet(sls_gender_yoy, "Sales_TY_LY_Gender")
+        _write_styled_sheet(sls_age_yoy, "Sales_TY_LY_AFS_Size")
 
         deg_cat_only = deg_cat_df[deg_cat_df["GAP"] < 0] if not deg_cat_df.empty else deg_cat_df
         deg_sub_only = deg_sub_df[deg_sub_df["GAP"] < 0] if not deg_sub_df.empty else deg_sub_df
-        deg_cat_only.to_excel(writer, sheet_name="Degrowth_Category", index=False)
-        deg_sub_only.to_excel(writer, sheet_name="Degrowth_SubCategory", index=False)
+        deg_ptype_only = deg_ptype_df[deg_ptype_df["GAP"] < 0] if not deg_ptype_df.empty else deg_ptype_df
+        _write_styled_sheet(deg_cat_only, "Degrowth_Category")
+        _write_styled_sheet(deg_sub_only, "Degrowth_SubCategory")
+        _write_styled_sheet(deg_ptype_only, "Degrowth_ProductType")
 
-        wb = writer.book
-        fmt_blue = wb.add_format({"bold": True, "bg_color": "#D9E8F5", "border": 1, "text_wrap": True, "valign": "vcenter"})
-        fmt_pink = wb.add_format({"bold": True, "bg_color": "#F4CCCC", "border": 1, "text_wrap": True, "valign": "vcenter"})
-        fmt_peach = wb.add_format({"bold": True, "bg_color": "#FCE5CD", "border": 1, "text_wrap": True, "valign": "vcenter"})
-        fmt_wrap = wb.add_format({"text_wrap": True, "valign": "top", "border": 1})
-        fmt_red = wb.add_format({"font_color": "#CC0000", "bold": True, "border": 1, "valign": "top"})
-        for s_name, s_df in [("Degrowth_Category", deg_cat_only), ("Degrowth_SubCategory", deg_sub_only)]:
-            ws = writer.sheets[s_name]
-            for c_idx, col_name in enumerate(s_df.columns):
-                if col_name in ("NET %", "QTY %", "GAP", "Qty Gap"):
-                    ws.write(0, c_idx, col_name, fmt_pink)
-                elif col_name in ("DE GROWTH REASON", "Plan of Action"):
-                    ws.write(0, c_idx, col_name, fmt_peach)
-                    ws.set_column(c_idx, c_idx, 38, fmt_wrap)
-                else:
-                    ws.write(0, c_idx, col_name, fmt_blue)
-                    ws.set_column(c_idx, c_idx, 15)
-            if "GAP" in s_df.columns:
-                gap_c = list(s_df.columns).index("GAP")
-                for r_idx, g_val in enumerate(s_df["GAP"], start=1):
-                    ws.write(r_idx, gap_c, g_val, fmt_red)
-
-        age_pid_df.to_excel(writer, sheet_name="ProductID_Ageing_Analysis", index=False)
-        cum_age_df.to_excel(writer, sheet_name="Ageing_Thresholds_30_365", index=False)
-        unified_age_df.to_excel(writer, sheet_name="Ageing_Buckets_and_Sales", index=False)
+        _write_styled_sheet(age_pid_df, "ProductID_Ageing_Analysis")
+        _write_styled_sheet(cum_age_df, "Ageing_Thresholds_30_365")
+        _write_styled_sheet(unified_age_df, "Ageing_Buckets_and_Sales")
         if not sold_not_in_age_df.empty:
-            sold_not_in_age_df.to_excel(writer, sheet_name="Sold_Not_In_Ageing", index=False)
-        staff_perf_disp.to_excel(writer, sheet_name="Salesman_Performance", index=False)
-        unified_staff_df.to_excel(writer, sheet_name="Salesman_Category_Unified", index=False)
-        wow_summary_df.to_excel(writer, sheet_name="Staff_Bill_Wise_Report", index=False)
+            _write_styled_sheet(sold_not_in_age_df, "Sold_Not_In_Ageing")
+        _write_styled_sheet(staff_perf_disp, "Salesman_Performance", is_salesman_perf=True)
+        _write_styled_sheet(
+            unified_staff_disp if "unified_staff_disp" in globals() and not staff_sales_df.empty else unified_staff_df,
+            "Salesman_Category_Unified",
+            is_cat_contrib=True,
+        )
+        _write_styled_sheet(wow_summary_df, "Staff_Bill_Wise_Report")
         if not pwr_df.empty:
-            pwr_df.to_excel(writer, sheet_name="Product_Wise_Report", index=False)
+            _write_styled_sheet(pwr_df, "Product_Wise_Report")
         if not pos_bill_df.empty:
             _exp_bd = pos_bill_df[bill_detail_cols].sort_values("Bill_Net_Sales_Rs", ascending=False).copy()
             if pd.api.types.is_datetime64_any_dtype(_exp_bd["BillDate"]):
                 _exp_bd["BillDate"] = _exp_bd["BillDate"].dt.strftime("%d-%b-%Y").fillna("")
-            _exp_bd.to_excel(writer, sheet_name="Bill_Wise_Details", index=False)
-        reorder_df.to_excel(writer, sheet_name="Priority_Replenishment", index=False)
-        excess_df.to_excel(writer, sheet_name="Excess_and_180d_Ageing", index=False)
+            _write_styled_sheet(_exp_bd, "Bill_Wise_Details")
+        _write_styled_sheet(reorder_df, "Priority_Replenishment")
+        _write_styled_sheet(excess_df, "Excess_and_180d_Ageing")
 
     safe_store_slug = re.sub(r"[^A-Za-z0-9]+", "_", store_display_name).strip("_") or "Store"
     st.download_button(
