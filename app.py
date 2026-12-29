@@ -123,6 +123,14 @@ def clean_pid(series: pd.Series) -> pd.Series:
     return s.where(~s.str.lower().isin(["nan", "none", "null", "na", "-"]), "")
 
 
+def normalize_gender(series: pd.Series, default: str = "Both / Unisex") -> pd.Series:
+    """Merge Both and Unisex (and blank/case variants) into one unified 'Both / Unisex' label."""
+    s = normalize_label(series, default=default)
+    low = s.str.lower().str.replace(r"\s+", " ", regex=True).str.strip()
+    is_both_unisex = low.isin(["both", "unisex", "both / unisex", "both/unisex", "both & unisex", "uni sex", "uni-sex", "u", "all", ""])
+    return s.where(~is_both_unisex, "Both / Unisex")
+
+
 def normalize_label(series: pd.Series, default: str = "") -> pd.Series:
     """Merge case/spacing variants (e.g. 'female'/'Female' -> 'Female', 'male'/'Male' -> 'Male', 'both'/'Both' -> 'Both')."""
     s = (
@@ -270,6 +278,8 @@ def render_wrapped_table(
             else:
                 disp = "" if pd.isna(val) else str(val)
             extra = cell_style_fn(col, val, row) if cell_style_fn else ""
+            if (not extra) and isinstance(val, (int, float, np.number)) and pd.notna(val) and float(val) < 0:
+                extra = "background:#fee2e2;color:#991b1b;font-weight:700;"
             wrap_css = (
                 "white-space:normal;word-wrap:break-word;min-width:290px;max-width:440px;line-height:1.45;"
                 if col in remark_cols
@@ -693,7 +703,7 @@ def normalize_stock_df(raw_df: pd.DataFrame) -> pd.DataFrame:
 
     out["RawSize"] = get_col_series(df, c_size).fillna("Free Size").astype(str).str.strip() if c_size else "Free Size"
     out["AgeGroup"] = out["RawSize"].apply(standardize_age)
-    out["Gender"] = normalize_label(get_col_series(df, c_gender), "Unisex") if c_gender else "Unisex"
+    out["Gender"] = normalize_gender(get_col_series(df, c_gender)) if c_gender else "Both / Unisex"
     out["ProductType"] = normalize_label(get_col_series(df, c_ptype), "Merchandise") if c_ptype else "Merchandise"
 
     if c_age_days:
@@ -763,7 +773,7 @@ def normalize_ageing_df(raw_df: pd.DataFrame, analysis_date: datetime.date | Non
 
     out["RawSize"] = get_col_series(df, c_size).fillna("Free Size").astype(str).str.strip() if c_size else "Free Size"
     out["AgeGroup"] = out["RawSize"].apply(standardize_age)
-    out["Gender"] = normalize_label(get_col_series(df, c_gender), "Unisex") if c_gender else "Unisex"
+    out["Gender"] = normalize_gender(get_col_series(df, c_gender)) if c_gender else "Both / Unisex"
     out["ProductType"] = normalize_label(get_col_series(df, c_ptype), "Merchandise") if c_ptype else "Merchandise"
 
     if c_age:
@@ -866,7 +876,7 @@ def normalize_sales_df(raw_df: pd.DataFrame) -> pd.DataFrame:
     out["GiftCertAmt"] = pd.to_numeric(get_col_series(df, c_gc), errors="coerce").fillna(0.0) if c_gc else 0.0
     out["RawSize"] = get_col_series(df, c_size).fillna("Free Size").astype(str).str.strip() if c_size else "Free Size"
     out["AgeGroup"] = out["RawSize"].apply(standardize_age)
-    out["Gender"] = normalize_label(get_col_series(df, c_gender), "Unisex") if c_gender else "Unisex"
+    out["Gender"] = normalize_gender(get_col_series(df, c_gender)) if c_gender else "Both / Unisex"
     out["ProductType"] = normalize_label(get_col_series(df, c_ptype), "Merchandise") if c_ptype else "Merchandise"
 
     mask_valid = ~is_excluded_merchandise(out["Category"], out["SubCategory"], out["ProductType"])
@@ -951,22 +961,51 @@ def build_sales_yoy_table(ty_df: pd.DataFrame, ly_df: pd.DataFrame, dim: str) ->
     return df
 
 
+def highlight_negative_cells(styler):
+    """Highlight every negative numeric cell across any Streamlit DataFrame in soft light red."""
+    def _neg_css(v):
+        try:
+            if isinstance(v, (int, float, np.number)) and pd.notna(v) and float(v) < 0:
+                return "background-color:#fee2e2;color:#991b1b;font-weight:700;"
+        except Exception:
+            pass
+        return ""
+    if hasattr(styler, "map"):
+        return styler.map(_neg_css)
+    return styler.applymap(_neg_css)
+
+
+
+
+def _show_df_neg(obj, **kwargs):
+    """Display a Streamlit DataFrame or Styler with automatic light-red highlight on ALL negative numeric cells."""
+    try:
+        if hasattr(obj, "data") and hasattr(obj, "map"):  # Styler
+            obj = highlight_negative_cells(obj)
+        elif isinstance(obj, pd.DataFrame):
+            obj = highlight_negative_cells(obj.style)
+    except Exception:
+        pass
+    st.dataframe(obj, **kwargs)
+
 def format_sales_yoy_styler(df: pd.DataFrame):
-    return df.style.format(
-        {
-            "TY_Qty": "{:,.0f}",
-            "TY_Gross_MRP": "Rs. {:,.0f}",
-            "TY_Net_Sale": "Rs. {:,.0f}",
-            "TY_Discount_Rs": "Rs. {:,.0f}",
-            "TY_Disc_%": "{:.1f}%",
-            "LY_Qty": "{:,.0f}",
-            "LY_Gross_MRP": "Rs. {:,.0f}",
-            "LY_Net_Sale": "Rs. {:,.0f}",
-            "LY_Discount_Rs": "Rs. {:,.0f}",
-            "LY_Disc_%": "{:.1f}%",
-            "Qty_Growth_%": "{:+.1f}%",
-            "Net_Sale_Growth_%": "{:+.1f}%",
-        }
+    return highlight_negative_cells(
+        df.style.format(
+            {
+                "TY_Qty": "{:,.0f}",
+                "TY_Gross_MRP": "Rs. {:,.0f}",
+                "TY_Net_Sale": "Rs. {:,.0f}",
+                "TY_Discount_Rs": "Rs. {:,.0f}",
+                "TY_Disc_%": "{:.1f}%",
+                "LY_Qty": "{:,.0f}",
+                "LY_Gross_MRP": "Rs. {:,.0f}",
+                "LY_Net_Sale": "Rs. {:,.0f}",
+                "LY_Discount_Rs": "Rs. {:,.0f}",
+                "LY_Disc_%": "{:.1f}%",
+                "Qty_Growth_%": "{:+.1f}%",
+                "Net_Sale_Growth_%": "{:+.1f}%",
+            }
+        )
     )
 
 
@@ -1398,6 +1437,9 @@ f_ageing_raw = apply_filters(ageing_raw_norm)
 f_ly_stock = apply_filters(ly_stock_df)
 f_ly_sales = apply_filters(ly_sales_df)
 
+for _gdf in (f_stock, f_sales, f_ageing, f_ly_stock, f_ly_sales):
+    if not _gdf.empty and "Gender" in _gdf.columns:
+        _gdf["Gender"] = normalize_gender(_gdf["Gender"])
 f_ageing["Old180Qty"] = np.where(f_ageing["AgeDays"] > 180, f_ageing["SOH"], 0)
 f_ageing["Old180MRP"] = np.where(f_ageing["AgeDays"] > 180, f_ageing["StockMRP"], 0)
 
@@ -1466,6 +1508,7 @@ if not git_df.empty and not merged.empty:
     merged["GITQty"] = merged["ProductID"].map(_git_map).fillna(0.0).astype(float)
 else:
     merged["GITQty"] = 0.0
+merged["Gender"] = normalize_gender(merged["Gender"])
 merged["EffectiveStock"] = merged["SOH"] + merged["GITQty"]
 
 merged["UnitMRP"] = np.where(merged["AvgMRP"] > 0, merged["AvgMRP"], merged["SaleUnitMRP"])
@@ -1683,7 +1726,7 @@ with tab_yoy_stk:
         _ys_all_cats = sorted(set(f_stock["Category"].dropna().astype(str)).union(set(f_ly_stock["Category"].dropna().astype(str))))
         _ys_f1, _ys_f2, _ys_f3 = st.columns([1.2, 1.2, 1.3])
         with _ys_f1:
-            _ys_sel_cats = st.multiselect("🏷️ Filter Category", options=_ys_all_cats, default=[], key="yoy_stk_cat_ms")
+            _ys_sel_cats = st.multiselect("🏷️ Filter Category", options=_ys_all_cats, default=[], placeholder="All Categories (Click to select)", key="yoy_stk_cat_ms")
         _ty_s_view = f_stock[f_stock["Category"].isin(_ys_sel_cats)] if _ys_sel_cats else f_stock
         _ly_s_view = f_ly_stock[f_ly_stock["Category"].isin(_ys_sel_cats)] if _ys_sel_cats else f_ly_stock
         _ty_sl_view = f_sales[f_sales["Category"].isin(_ys_sel_cats)] if _ys_sel_cats else f_sales
@@ -1691,7 +1734,7 @@ with tab_yoy_stk:
 
         _ys_all_subs = sorted(set(_ty_s_view["SubCategory"].dropna().astype(str)).union(set(_ly_s_view["SubCategory"].dropna().astype(str))))
         with _ys_f2:
-            _ys_sel_subs = st.multiselect("Filter Sub-Category", options=_ys_all_subs, default=[], key="yoy_stk_sub_ms")
+            _ys_sel_subs = st.multiselect("Filter Sub-Category", options=_ys_all_subs, default=[], placeholder="All Sub-Categories (Click to select)", key="yoy_stk_sub_ms")
         if _ys_sel_subs:
             _ty_s_view = _ty_s_view[_ty_s_view["SubCategory"].isin(_ys_sel_subs)]
             _ly_s_view = _ly_s_view[_ly_s_view["SubCategory"].isin(_ys_sel_subs)]
@@ -1741,7 +1784,7 @@ with tab_yoy_stk:
             st.plotly_chart(fig_sk2, use_container_width=True)
 
         st.markdown(f"**1. TY vs LY Stock Gap ({stk_slice}-Wise — MRP & Qty Only)**")
-        st.dataframe(
+        _show_df_neg(
             yoy_stk_df.style.format(
                 {
                     "TY_SOH_Qty": "{:,.0f}",
@@ -1782,7 +1825,7 @@ with tab_yoy_stk:
         soh_vs_sales_sub["SOH_MRP_Gap"] = soh_vs_sales_sub["TY_SOH_MRP"] - soh_vs_sales_sub["LY_SOH_MRP"]
         soh_vs_sales_sub = soh_vs_sales_sub.sort_values("TY_Net_Sales", ascending=False)
 
-        st.dataframe(
+        _show_df_neg(
             soh_vs_sales_sub.style.format(
                 {
                     "TY_SOH_Qty": "{:,.0f}",
@@ -1807,13 +1850,36 @@ with tab_yoy_stk:
 with tab_yoy_sls:
     st.subheader(f"💰 TY vs LY Sales Comparison — MRP, Net Sale & Discount ({analysis_date_str})")
 
-    ly_disc_pct = (ly_disc_amt / ly_sales_mrp * 100) if ly_sales_mrp > 0 else 0.0
+    _ysls_c1, _ysls_c2 = st.columns(2)
+    _ysls_all_cats = sorted(set(f_sales["Category"].dropna().astype(str)).union(set(f_ly_sales["Category"].dropna().astype(str))))
+    with _ysls_c1:
+        _ysls_sel_cats = st.multiselect("🏷️ Category Filter", options=_ysls_all_cats, default=[], placeholder="All Categories (Click to select)", key="yoy_sls_cat_ms")
+    _ysls_ty_view = f_sales[f_sales["Category"].isin(_ysls_sel_cats)] if _ysls_sel_cats else f_sales
+    _ysls_ly_view = f_ly_sales[f_ly_sales["Category"].isin(_ysls_sel_cats)] if _ysls_sel_cats else f_ly_sales
+    _ysls_all_subs = sorted(set(_ysls_ty_view["SubCategory"].dropna().astype(str)).union(set(_ysls_ly_view["SubCategory"].dropna().astype(str))))
+    with _ysls_c2:
+        _ysls_sel_subs = st.multiselect("Sub-Category Filter", options=_ysls_all_subs, default=[], placeholder="All Sub-Categories (Click to select)", key="yoy_sls_sub_ms")
+    if _ysls_sel_subs:
+        _ysls_ty_view = _ysls_ty_view[_ysls_ty_view["SubCategory"].isin(_ysls_sel_subs)]
+        _ysls_ly_view = _ysls_ly_view[_ysls_ly_view["SubCategory"].isin(_ysls_sel_subs)]
+
+    _ys_ty_mrp = float(_ysls_ty_view["SalesMRP"].sum())
+    _ys_ty_net = float(_ysls_ty_view["NetSales"].sum())
+    _ys_ty_qty = float(_ysls_ty_view["SalesQty"].sum())
+    _ys_ty_disc = float(_ysls_ty_view["DiscountAmt"].sum())
+    _ys_ty_dp = (_ys_ty_disc / _ys_ty_mrp * 100) if _ys_ty_mrp > 0 else 0.0
+    _ys_ly_mrp = float(_ysls_ly_view["SalesMRP"].sum())
+    _ys_ly_net = float(_ysls_ly_view["NetSales"].sum())
+    _ys_ly_qty = float(_ysls_ly_view["SalesQty"].sum())
+    _ys_ly_disc = float(_ysls_ly_view["DiscountAmt"].sum())
+    _ys_ly_dp = (_ys_ly_disc / _ys_ly_mrp * 100) if _ys_ly_mrp > 0 else 0.0
+
     sl1, sl2, sl3, sl4, sl5 = st.columns(5)
-    sl1.metric("TY GROSS MRP", format_rs(tot_sales_mrp), f"LY: {format_rs(ly_sales_mrp)} ({pct_change_safe(tot_sales_mrp, ly_sales_mrp):+.1f}%)")
-    sl2.metric("TY NET SALE (TOTAL PRICE)", format_rs(tot_net_sales), f"LY: {format_rs(ly_net_sales)} ({pct_change_safe(tot_net_sales, ly_net_sales):+.1f}%)")
-    sl3.metric("TY SALES QTY", f"{tot_sales_qty:,.0f} Qty", f"LY: {ly_sales_qty:,.0f} Qty ({pct_change_safe(tot_sales_qty, ly_sales_qty):+.1f}%)")
-    sl4.metric("TY DISCOUNT (RS.)", format_rs(tot_disc_amt), f"LY: {format_rs(ly_disc_amt)}")
-    sl5.metric("TY DISCOUNT %", f"{tot_disc_pct:.2f}%", f"LY: {ly_disc_pct:.2f}%")
+    sl1.metric("TY GROSS MRP", format_rs(_ys_ty_mrp), f"LY: {format_rs(_ys_ly_mrp)} ({pct_change_safe(_ys_ty_mrp, _ys_ly_mrp):+.1f}%)")
+    sl2.metric("TY NET SALE (TOTAL PRICE)", format_rs(_ys_ty_net), f"LY: {format_rs(_ys_ly_net)} ({pct_change_safe(_ys_ty_net, _ys_ly_net):+.1f}%)")
+    sl3.metric("TY SALES QTY", f"{_ys_ty_qty:,.0f} Qty", f"LY: {_ys_ly_qty:,.0f} Qty ({pct_change_safe(_ys_ty_qty, _ys_ly_qty):+.1f}%)")
+    sl4.metric("TY DISCOUNT (RS.)", format_rs(_ys_ty_disc), f"LY: {format_rs(_ys_ly_disc)}")
+    sl5.metric("TY DISCOUNT %", f"{_ys_ty_dp:.2f}%", f"LY: {_ys_ly_dp:.2f}%")
 
     sls_cat_yoy = build_sales_yoy_table(f_sales, f_ly_sales, "Category")
     sls_sub_yoy = build_sales_yoy_table(f_sales, f_ly_sales, "SubCategory")
@@ -1825,15 +1891,15 @@ with tab_yoy_sls:
         ["1. Category", "2. Sub-Category", "3. Brand", "4. Gender", "5. AFS Size / Age × Category"]
     )
     with st_cat:
-        st.dataframe(format_sales_yoy_styler(sls_cat_yoy), use_container_width=True, hide_index=True)
+        _show_df_neg(format_sales_yoy_styler(sls_cat_yoy), use_container_width=True, hide_index=True)
     with st_sub:
-        st.dataframe(format_sales_yoy_styler(sls_sub_yoy), use_container_width=True, hide_index=True)
+        _show_df_neg(format_sales_yoy_styler(sls_sub_yoy), use_container_width=True, hide_index=True)
     with st_brd:
-        st.dataframe(format_sales_yoy_styler(sls_brand_yoy), use_container_width=True, hide_index=True)
+        _show_df_neg(format_sales_yoy_styler(sls_brand_yoy), use_container_width=True, hide_index=True)
     with st_gen:
-        st.dataframe(format_sales_yoy_styler(sls_gender_yoy), use_container_width=True, hide_index=True)
+        _show_df_neg(format_sales_yoy_styler(sls_gender_yoy), use_container_width=True, hide_index=True)
     with st_age:
-        st.dataframe(format_sales_yoy_styler(sls_age_yoy), use_container_width=True, hide_index=True)
+        _show_df_neg(format_sales_yoy_styler(sls_age_yoy), use_container_width=True, hide_index=True)
         st.divider()
         st.markdown("**Category × AFS Size / Age Matrix (Har Category Mein Kis Age/Size Ki Kitni Qty Biki)**")
         if not f_sales.empty:
@@ -1841,7 +1907,7 @@ with tab_yoy_sls:
             ordered_idx = [a for a in AGE_ORDER if a in age_cat_piv.index] + [a for a in age_cat_piv.index if a not in AGE_ORDER]
             age_cat_piv = age_cat_piv.reindex(ordered_idx)
             age_cat_piv["Total_Qty"] = age_cat_piv.sum(axis=1)
-            st.dataframe(age_cat_piv.style.format("{:,.0f}"), use_container_width=True)
+            _show_df_neg(age_cat_piv.style.format("{:,.0f}"), use_container_width=True)
 
 # ================= TAB 4: DEGROWTH ANALYSIS (DATE FILTER + SUBCAT FILTER + NO ACTION ON SUBCAT) =================
 with tab_deg:
@@ -1895,8 +1961,8 @@ with tab_deg:
             return "#fff3e0"
         return "#e3f2fd"
     def _deg_cell_css(c, v, r):
-        if c == "GAP" and pd.notna(v) and float(v) < 0:
-            return "color:#b91c1c;font-weight:700;"
+        if isinstance(v, (int, float, np.number)) and pd.notna(v) and float(v) < 0:
+            return "background:#fee2e2;color:#991b1b;font-weight:700;"
         return ""
 
     st.markdown("**1. Category-Level Degrowth Analysis & Plan of Action**")
@@ -1915,6 +1981,7 @@ with tab_deg:
             "Filter Category (Sub-Category Degrowth)",
             options=sorted({str(x) for x in disp_deg_sub["Category Name"].unique() if pd.notna(x)}) if not disp_deg_sub.empty else [],
             default=[],
+            placeholder="All Categories (Click to select)",
             key="deg_sub_cat_ms",
         )
     sub_pool_deg = disp_deg_sub[disp_deg_sub["Category Name"].isin(deg_cat_sel)] if deg_cat_sel else disp_deg_sub
@@ -1923,6 +1990,7 @@ with tab_deg:
             "Filter Sub-Category",
             options=sorted({str(x) for x in sub_pool_deg["SubCategory Name"].unique() if pd.notna(x)}) if not sub_pool_deg.empty else [],
             default=[],
+            placeholder="All Sub-Categories (Click to select)",
             key="deg_sub_ms",
         )
     if deg_sub_sel:
@@ -1949,9 +2017,23 @@ with tab_deg:
 # ================= TAB 5: BRAND, GENDER & AFS SIZE =================
 with tab_bga:
     st.subheader("🏷️ Brand, Gender & AFS Size / Age-Group Stock Gap")
+    _bg_f1, _bg_f2, _bg_f3 = st.columns(3)
+    with _bg_f1:
+        _bg_brands = st.multiselect("Brand Filter", options=sorted({str(x) for x in merged["Brand"].dropna().unique()}) if not merged.empty else [], default=[], placeholder="All Brands (Click to select)", key="bga_brand_ms")
+    with _bg_f2:
+        _bg_genders = st.multiselect("Gender Filter", options=sorted({str(x) for x in merged["Gender"].dropna().unique()}) if not merged.empty else [], default=[], placeholder="All Genders (Click to select)", key="bga_gender_ms")
+    with _bg_f3:
+        _bg_ages = st.multiselect("AFS Size / Age Filter", options=sorted({str(x) for x in merged["AgeGroup"].dropna().unique()}) if not merged.empty else [], default=[], placeholder="All Sizes (Click to select)", key="bga_age_ms")
+    _bga_df = merged.copy()
+    if _bg_brands:
+        _bga_df = _bga_df[_bga_df["Brand"].isin(_bg_brands)]
+    if _bg_genders:
+        _bga_df = _bga_df[_bga_df["Gender"].isin(_bg_genders)]
+    if _bg_ages:
+        _bga_df = _bga_df[_bga_df["AgeGroup"].isin(_bg_ages)]
 
     st.markdown("### 1. Brand-Wise Stock Gap & Sales")
-    brand_tbl = merged.groupby("Brand", as_index=False).agg(
+    brand_tbl = _bga_df.groupby("Brand", as_index=False).agg(
         SOH_Qty=("SOH", "sum"),
         SOH_MRP=("StockMRP", "sum"),
         Sales_Qty=("SalesQty", "sum"),
@@ -1969,7 +2051,7 @@ with tab_bga:
     brand_tbl["Sales_Share_Qty_%"] = np.where(tot_sales_qty > 0, brand_tbl["Sales_Qty"] / tot_sales_qty * 100, 0.0)
     brand_tbl["Sales_Share_Val_%"] = np.where(tot_net_sales > 0, brand_tbl["Net_Sales"] / tot_net_sales * 100, 0.0)
     brand_tbl = brand_tbl.sort_values("Net_Sales", ascending=False)
-    st.dataframe(
+    _show_df_neg(
         brand_tbl.style.format(
             {
                 "SOH_Qty": "{:,.0f}",
@@ -1995,7 +2077,7 @@ with tab_bga:
 
     st.divider()
     st.markdown("### 2. Gender-Wise Stock vs Sales Mix")
-    gender_tbl = merged.groupby("Gender", as_index=False).agg(
+    gender_tbl = _bga_df.groupby("Gender", as_index=False).agg(
         SOH_Qty=("SOH", "sum"),
         SOH_MRP=("StockMRP", "sum"),
         Sales_Qty=("SalesQty", "sum"),
@@ -2013,7 +2095,7 @@ with tab_bga:
     gender_tbl["Sales_Share_Qty_%"] = np.where(tot_sales_qty > 0, gender_tbl["Sales_Qty"] / tot_sales_qty * 100, 0.0)
     gender_tbl["Sales_Share_Val_%"] = np.where(tot_net_sales > 0, gender_tbl["Net_Sales"] / tot_net_sales * 100, 0.0)
     gender_tbl = gender_tbl.sort_values("Net_Sales", ascending=False)
-    st.dataframe(
+    _show_df_neg(
         gender_tbl.style.format(
             {
                 "SOH_Qty": "{:,.0f}",
@@ -2039,7 +2121,7 @@ with tab_bga:
 
     st.divider()
     st.markdown("### 3. AFS Size / Age-Group & Gender Gap Matrix")
-    age_tbl = merged.groupby(["AgeGroup", "Gender"], as_index=False).agg(
+    age_tbl = _bga_df.groupby(["AgeGroup", "Gender"], as_index=False).agg(
         SOH_Qty=("SOH", "sum"),
         SOH_MRP=("StockMRP", "sum"),
         Period_Sales_Qty=("SalesQty", "sum"),
@@ -2053,7 +2135,7 @@ with tab_bga:
     age_tbl["Cover_Mo"] = np.where(age_tbl["Monthly_Avg_Qty"] > 0, age_tbl["SOH_Qty"] / age_tbl["Monthly_Avg_Qty"], 0.0)
     age_tbl["AgeRank"] = age_tbl["AgeGroup"].apply(lambda x: AGE_ORDER.index(x) if x in AGE_ORDER else 99)
     age_tbl = age_tbl.sort_values(["AgeRank", "Gender"]).drop(columns=["AgeRank"])
-    st.dataframe(
+    _show_df_neg(
         age_tbl.style.format(
             {
                 "SOH_Qty": "{:,.0f}",
@@ -2075,8 +2157,18 @@ with tab_bga:
 # ================= TAB 6: CATEGORY & SUB-CATEGORY =================
 with tab_cat:
     st.subheader("Category & Sub-Category Performance Drill-Down")
+    _cs_f1, _cs_f2 = st.columns(2)
+    with _cs_f1:
+        _cs_cat_opts = sorted({str(x) for x in merged["Category"].dropna().unique()}) if not merged.empty else []
+        _cs_sel_cats = st.multiselect("🏷️ Category Filter", options=_cs_cat_opts, default=[], placeholder="All Categories (Click to select)", key="cat_drill_cat_ms")
+    _cs_pool = merged[merged["Category"].isin(_cs_sel_cats)] if _cs_sel_cats else merged
+    with _cs_f2:
+        _cs_sub_opts = sorted({str(x) for x in _cs_pool["SubCategory"].dropna().unique()}) if not _cs_pool.empty else []
+        _cs_sel_subs = st.multiselect("Sub-Category Filter", options=_cs_sub_opts, default=[], placeholder="All Sub-Categories (Click to select)", key="cat_drill_sub_ms")
+    if _cs_sel_subs:
+        _cs_pool = _cs_pool[_cs_pool["SubCategory"].isin(_cs_sel_subs)]
     div_m = max(sales_months_divisor, 1.0)
-    cat_sub = merged.groupby(["Category", "SubCategory"], as_index=False).agg(
+    cat_sub = _cs_pool.groupby(["Category", "SubCategory"], as_index=False).agg(
         SOH_Qty=("SOH", "sum"),
         SOH_MRP=("StockMRP", "sum"),
         Sales_Qty=("SalesQty", "sum"),
@@ -2117,7 +2209,7 @@ with tab_cat:
         ]
     ].sort_values("Net_Sales", ascending=False)
 
-    st.dataframe(
+    _show_df_neg(
         cat_sub.style.format(
             {
                 "SOH_Qty": "{:,.0f}",
@@ -2222,7 +2314,7 @@ with tab_age:
     )
 
     st.markdown("**1. Unified Ageing Stock, Sales Contribution & Sell-Through (100% SOH + Fresh + Sold-Out in One Table)**")
-    st.dataframe(
+    _show_df_neg(
         unified_age_df.style.format(
             {
                 "SOH_Qty": "{:,.0f}",
@@ -2271,7 +2363,7 @@ with tab_age:
         st.plotly_chart(fig_b, use_container_width=True)
     with c_a2:
         st.markdown("**2. Cumulative Total Summary (> 30d, > 90d, > 180d, > 270d, > 365d — Running Total)**")
-        st.dataframe(
+        _show_df_neg(
             cum_age_df.style.format(
                 {
                     "SOH_Qty": "{:,.0f}",
@@ -2292,16 +2384,16 @@ with tab_age:
     st.markdown("**3. ProductID Ageing & Top/Bottom Seller Analysis (Same Format with Ageing Bucket & Days)**")
     ac1, ac2, ac3, ac4, ac5 = st.columns([1.15, 1.15, 1.1, 0.9, 1.2])
     with ac1:
-        age_pid_cats = st.multiselect("Category (Multi-Select)", sorted(merged["Category"].unique()), default=[], key="age_pid_cat_ms")
+        age_pid_cats = st.multiselect("Category (Multi-Select)", sorted(merged["Category"].unique()), default=[], placeholder="All Categories (Click to select)", key="age_pid_cat_ms")
     age_sub_opts = sorted(merged[merged["Category"].isin(age_pid_cats)]["SubCategory"].unique()) if age_pid_cats else sorted(merged["SubCategory"].unique())
     with ac2:
-        age_pid_subs = st.multiselect("Sub-Category (Multi-Select)", age_sub_opts, default=[], key="age_pid_sub_ms")
+        age_pid_subs = st.multiselect("Sub-Category (Multi-Select)", age_sub_opts, default=[], placeholder="All Sub-Categories (Click to select)", key="age_pid_sub_ms")
     with ac3:
         age_rank_mode = st.selectbox("View Type", ["All Products", "Best Sellers (Top N)", "Bottom Sellers (Bottom N)"], key="age_rank_mode")
     with ac4:
         age_top_n = st.selectbox("Limit (N)", [10, 50, 100, 200, "All"], index=1, key="age_top_n")
     with ac5:
-        age_bucket_filt = st.multiselect("Filter Ageing Bucket", full_bucket_order, default=[], key="age_bkt_ms")
+        age_bucket_filt = st.multiselect("Filter Ageing Bucket", full_bucket_order, default=[], placeholder="All Buckets (Click to select)", key="age_bkt_ms")
 
     age_pid_base = merged.merge(pid_age_map_df, on="ProductID", how="left")
     age_pid_base["AgeBucket"] = np.where(
@@ -2370,7 +2462,7 @@ with tab_age:
         age_pid_disp = age_pid_disp.head(int(age_top_n))
 
     st.caption(f"Showing {len(age_pid_disp):,} ProductIDs out of {len(age_pid_df):,} matching rows.")
-    st.dataframe(
+    _show_df_neg(
         age_pid_disp.style.format(
             {
                 "AgeDays": "{:,.0f}",
@@ -2411,7 +2503,7 @@ with tab_age:
     sold_not_in_age_df["Sale_Val_Contrib_%"] = np.where(tot_net_sales > 0, sold_not_in_age_df["Net_Sales"] / tot_net_sales * 100, 0.0)
 
     if not sold_not_in_age_df.empty:
-        st.dataframe(
+        _show_df_neg(
             sold_not_in_age_df.head(200).style.format(
                 {
                     "Sales_Qty": "{:,.0f}",
@@ -2436,10 +2528,10 @@ with tab_staff:
     sc1, sc2, sc3, sc4 = st.columns([1.1, 1.1, 1.0, 1.35])
     with sc1:
         staff_list = sorted({str(x) for x in staff_sales_df["Salesman"].unique() if pd.notna(x)})
-        selected_staff_ms = st.multiselect("🔍 Salesman (Multi-Select)", options=staff_list, default=[], key="staff_ms")
+        selected_staff_ms = st.multiselect("🔍 Salesman (Multi-Select)", options=staff_list, default=[], placeholder="All Salesmen (Click to select)", key="staff_ms")
     with sc2:
         staff_cat_opts = sorted({str(x) for x in staff_sales_df["Category"].unique() if pd.notna(x)})
-        selected_staff_cats = st.multiselect("🏷️ Category (Multi-Select)", options=staff_cat_opts, default=[], key="staff_cat_ms")
+        selected_staff_cats = st.multiselect("🏷️ Category (Multi-Select)", options=staff_cat_opts, default=[], placeholder="All Categories (Click to select)", key="staff_cat_ms")
     with sc3:
         time_freq = st.radio("📅 Trend View", options=["Weekly", "Monthly", "Quarterly"], horizontal=True, key="staff_freq_rad")
     with sc4:
@@ -2967,7 +3059,7 @@ with tab_staff:
                 )
                 wow_summary_df = pd.concat([_w_grp, _tot_row], ignore_index=True)
 
-    st.dataframe(
+    _show_df_neg(
         wow_summary_df.style.format({c: "{:,.0f}" for c in bill_summary_cols[1:]}),
         use_container_width=True,
         hide_index=True,
@@ -2979,15 +3071,16 @@ with tab_pwr:
 
     pw1, pw2, pw3, pw4, pw5 = st.columns([1.05, 1.05, 1.05, 0.95, 1.1])
     with pw1:
-        pw_cats = st.multiselect("Category (Multi-Select)", sorted(merged["Category"].unique()) if not merged.empty else [], default=[], key="pwr_cat_ms")
+        pw_cats = st.multiselect("Category (Multi-Select)", sorted(merged["Category"].unique()) if not merged.empty else [], default=[], placeholder="All Categories (Click to select)", key="pwr_cat_ms")
     pw_sub_opts = sorted(merged[merged["Category"].isin(pw_cats)]["SubCategory"].unique()) if (pw_cats and not merged.empty) else (sorted(merged["SubCategory"].unique()) if not merged.empty else [])
     with pw2:
-        pw_subs = st.multiselect("Sub-Category (Multi-Select)", pw_sub_opts, default=[], key="pwr_sub_ms")
+        pw_subs = st.multiselect("Sub-Category (Multi-Select)", pw_sub_opts, default=[], placeholder="All Sub-Categories (Click to select)", key="pwr_sub_ms")
     with pw3:
         pw_recs = st.multiselect(
             "Action Status",
             options=["Replenish", "IBT (Transfer Out)", "Covered / Healthy", "No Sales - Clear/IBT"],
             default=[],
+            placeholder="All Status (Click to select)",
             key="pwr_rec_ms",
         )
     with pw4:
